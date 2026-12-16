@@ -268,8 +268,11 @@ func (d *Daemon) do(action string, fields ...any) {
 	d.tell(d.target(), msg)
 }
 
-// run carries out an action.
+// run carries out an action, flashing the pad first for one that flashes.
 func (d *Daemon) run(a config.Action) {
+	if color, ok := flashColors[a.Name]; ok {
+		d.flash(color)
+	}
 	switch {
 	case a.Text != "":
 		d.do("text", "text", a.Text, "submit", a.Submit)

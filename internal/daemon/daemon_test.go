@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dustinwdev/codex-micro-for-claude-code/internal/config"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/desktop"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/keys"
 )
@@ -517,5 +518,37 @@ func TestAKeyOfTheRowPicksAnOption(t *testing.T) {
 	}
 	if h.daemon.pick(1) {
 		t.Error("a top key was taken by the question")
+	}
+}
+
+// v.oai.rgbcfg takes its field names abbreviated: the long names leave the
+// LEDs as they are, with no error.
+func TestRingLookAbbreviates(t *testing.T) {
+	got, _ := json.Marshal(ringLook(0x00FF4C))
+	want := `{"ambient":{"e":1,"b":1,"s":0,"m":0,"c":65356},"keys":{"e":1,"b":1,"s":0,"m":0,"c":65356}}`
+	if string(got) != want {
+		t.Errorf("lit: got %s, want %s", got, want)
+	}
+	got, _ = json.Marshal(ringLook(0))
+	want = `{"ambient":{"e":0,"b":0,"s":0,"m":0,"c":0},"keys":{"e":0,"b":0,"s":0,"m":0,"c":0}}`
+	if string(got) != want {
+		t.Errorf("dark: got %s, want %s", got, want)
+	}
+}
+
+// Pressing approve, deny or archive flashes its color; a flash not yet
+// shown gives way to the next.
+func TestActionsFlash(t *testing.T) {
+	d := &Daemon{flashes: make(chan int, 1), log: log.New(io.Discard, "", 0), sessions: map[string]*Session{}}
+	d.run(config.Action{Name: "approve"})
+	d.run(config.Action{Name: "deny"})
+	if got := <-d.flashes; got != flashColors["deny"] {
+		t.Errorf("flashed %#x, want deny's %#x", got, flashColors["deny"])
+	}
+	d.run(config.Action{Name: "none"})
+	select {
+	case got := <-d.flashes:
+		t.Errorf("none flashed %#x", got)
+	default:
 	}
 }

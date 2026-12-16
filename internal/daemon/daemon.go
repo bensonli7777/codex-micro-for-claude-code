@@ -13,6 +13,8 @@
 //	POST /sessions/{id}/question have the agent keys answer the session's
 //	                             question dialog (Question); {"count": 0}
 //	                             once it is answered
+//	POST /flash                  flash the pad as an action does:
+//	                             {"action": "approve"}
 //	GET  /status                 the pad and each session, for doctor
 package daemon
 
@@ -143,6 +145,7 @@ type Daemon struct {
 	desktop    desktop.Desktop
 	log        *log.Logger
 	dirty      chan struct{} // the lights need sending
+	flashes    chan int      // a color for the pad to flash
 	exit       func()        // ends the process, to make way for another daemon
 	remoteAPI  remoteAPI     // Claude's servers, for sessions on other computers
 
@@ -183,6 +186,7 @@ func New(version, dir string, origin Origin, d desktop.Desktop, logger *log.Logg
 		desktop:     d,
 		log:         logger,
 		dirty:       make(chan struct{}, 1),
+		flashes:     make(chan int, 1),
 		exit:        func() { os.Exit(0) },
 		sessions:    map[string]*Session{},
 		remotes:     map[string]*remoteSession{},
@@ -206,6 +210,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	go d.deviceLoop(ctx)
 	go d.lightsLoop(ctx)
+	go d.flashLoop(ctx)
 	go d.reapLoop(ctx)
 	go d.remoteLoop(ctx)
 	go d.desktop.Follow(ctx, d.onFocus)
@@ -230,6 +235,7 @@ func (d *Daemon) handler() http.Handler {
 	mux.HandleFunc("POST /sessions/{id}/ask", d.handleAsk)
 	mux.HandleFunc("POST /sessions/{id}/question", d.handleQuestion)
 	mux.HandleFunc("GET /status", d.handleStatus)
+	mux.HandleFunc("POST /flash", d.handleFlash)
 	if d.endpoint.Token == "" {
 		return mux
 	}
@@ -366,6 +372,23 @@ func (d *Daemon) handleAsk(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Unlock()
 	reply(w, http.StatusOK, map[string]*string{"answer": answer})
+}
+
+// handleFlash flashes the pad as an action does, to see its color.
+func (d *Daemon) handleFlash(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+	}
+	color, ok := 0, false
+	if json.NewDecoder(r.Body).Decode(&body) == nil {
+		color, ok = flashColors[body.Action]
+	}
+	if !ok {
+		http.Error(w, "no such flash", http.StatusBadRequest)
+		return
+	}
+	d.flash(color)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // Question is a question dialog the agent keys answer: how many options it
