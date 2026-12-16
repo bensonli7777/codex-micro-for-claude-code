@@ -37,6 +37,7 @@ The six agent keys are not configurable: each shows its session's state and swit
 | `"submit"` | send what is typed in the prompt box |
 | `"fast"`, `"voice"` | toggle fast mode, voice mode |
 | `"fork"` | copy the conversation into a new terminal window |
+| `"archive"` | archive the session the Claude app shows; the app may ask to confirm, and refuses one still working |
 | `"effort-up"`, `"effort-down"` | step reasoning effort through low, medium, high, xhigh, max |
 | `"cycle-mode"` | cycle permission modes, as Shift+Tab does |
 | `"attention"` | switch to the session that most needs the user |

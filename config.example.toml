@@ -14,6 +14,7 @@
 #   "fast"           toggle fast mode (/fast)
 #   "voice"          toggle voice mode (/voice)
 #   "fork"           copy the conversation into a new terminal window
+#   "archive"        archive the session the Claude app shows (Claude app only)
 #   "effort-up"      raise or lower reasoning effort one step
 #   "effort-down"
 #   "cycle-mode"     cycle permission modes, as Shift+Tab does
@@ -33,7 +34,8 @@
 #   { run = "say done" }                 run a shell command
 #
 # Controls act on the session whose terminal has focus, or else the one a
-# control last went to. Approve and deny go to the session waiting on you.
+# control last went to. Approve and deny go to the session waiting on you;
+# archive, only to the session on screen in the Claude app.
 
 [keys]
 fast = "fast"        # lightning bolt
@@ -67,3 +69,14 @@ right = "next-session"
 # and the pad's channel button switches between them. USB is always used.
 # Unset, any channel. macOS only for now.
 # channel = 2
+
+[remote]
+# Light keys for the sessions of your Claude login that run on another
+# computer: Remote Control sessions on your other machines, and cloud
+# sessions. The daemon asks Claude's servers how each one stands every few
+# seconds, with the login Claude Code keeps on this computer (the Keychain on
+# macOS), and nothing connects to the other computer. Such a session takes
+# only a key no session here holds, and pressing that key opens it in the
+# Claude app. The pad's other controls don't act on it, but for answering a
+# question it asks while the Claude app shows it. Off unless set.
+# sessions = true

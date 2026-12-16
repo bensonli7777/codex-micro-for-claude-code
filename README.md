@@ -79,6 +79,7 @@ Install the codex-micro plugin for my Codex Micro macropad (https://github.com/d
 | --- | --- |
 | White | idle |
 | Blue | working |
+| Purple | done with its turn, but still running something in the background: a command, a Monitor, a subagent or a workflow (not a scheduled task). When that ends, green if you haven't looked at the answer yet |
 | Amber, pulsing | waiting for you to approve something |
 | Green | finished; turns white once you look at it |
 | Red | the last turn ended in an error |
@@ -101,7 +102,20 @@ Press a key to bring its session forward. A new session takes the first free key
 
 Approve and deny go to the session waiting on you, the focused one first, and answer its prompt directly: the keyboard still works alongside. Everything else acts on the session whose terminal has focus.
 
+**Archiving from the pad.** Map a key to `"archive"`, say `fast = "archive"` under `[keys]`, and it archives the session the Claude app shows: only that one, never a session out of sight. One on this computer is archived through the app itself, which may ask you to confirm first and refuses one still working. One on another computer is archived through Claude's servers, as the app does, once it is idle or finished; while it works or waits on you the key leaves it. Either way the app lists it under Archived, to reopen.
+
+**Answering Claude's questions.** While Claude asks you to pick from options, the row of four agent keys answers it: A to D light up from its left, and pressing one picks it. On a multi-select a key ticks its option (green) and the check key answers; the cross dismisses the question. The top two keys go on showing their sessions. With several sessions, the row answers only the session in front of you: a question in another leaves the keys to their sessions until you switch to it, by its key or on screen. To know which session is in front, codex-micro reads the Claude app's own log for the sessions it turns to, and watches Ghostty and iTerm2 windows. A question with no options is left to the keyboard.
+
 Under the prompt, each session shows its key and the pad's battery, such as `key 2 · 🔋61% · 1 waiting`.
+
+**Sessions on other computers.** With this in `~/.config/codex-micro/config.toml`, sessions you run elsewhere light keys too: Remote Control sessions on your other machines, and cloud sessions.
+
+```toml
+[remote]
+sessions = true
+```
+
+The daemon asks Claude's servers how each one stands every few seconds, with the Claude login Claude Code keeps on this computer, and nothing connects to the other computer. Only sessions open right now show. They take keys no session here holds and give them up to one that needs them. Pressing one's key opens it in the Claude app; the other controls act only on sessions here, but for one thing. While the Claude app shows one that asks you to pick from options, the row of four answers it as for a session here: A to D light up, a key picks (on a multi-select, ticks), the check key answers a multi-select and the cross dismisses, unless a session here waits on a prompt, which the check and cross answer first. The pad sends the answer to Claude's servers unsigned, not from a verified device, so a session whose policy asks for one may refuse it: the daemon's log says so, or the session's key stays amber, and you answer in the app instead. The servers' session list is not a published API, so this may stop working when it changes.
 
 ## Dictation
 

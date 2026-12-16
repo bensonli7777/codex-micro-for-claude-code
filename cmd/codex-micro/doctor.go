@@ -75,7 +75,10 @@ func doctor(w io.Writer) bool {
 		}
 		var keys []string
 		for _, s := range st.Sessions {
-			if s.Key != nil {
+			switch {
+			case s.Key != nil && s.Remote != "":
+				keys = append(keys, fmt.Sprintf("key %d %s (elsewhere: %s)", *s.Key, s.State, s.Remote))
+			case s.Key != nil:
 				keys = append(keys, fmt.Sprintf("key %d %s", *s.Key, s.State))
 			}
 		}

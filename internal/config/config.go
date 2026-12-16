@@ -39,8 +39,8 @@ func (a Action) String() string {
 // Actions are the built-in actions.
 var Actions = []string{
 	"approve", "deny", "interrupt", "submit", "fast", "voice", "fork",
-	"effort-up", "effort-down", "cycle-mode", "attention", "next-session",
-	"prev-session", "none",
+	"archive", "effort-up", "effort-down", "cycle-mode", "attention",
+	"next-session", "prev-session", "none",
 }
 
 // Config is what each control does.
@@ -48,6 +48,10 @@ type Config struct {
 	Controls map[string]map[string]Action // section, then control
 	Terminal []string                     // the command "fork" opens a terminal with
 	Channel  int                          // the Bluetooth channel to keep to, or 0 for any
+	// Remote lights keys for the Remote Control and cloud sessions of this
+	// computer's Claude login that run on other computers, as Claude's
+	// servers report them.
+	Remote bool
 }
 
 // Defaults is what each control does when config.toml says nothing of it.
@@ -113,9 +117,23 @@ func Load(path string) (Config, []string) {
 			}
 			continue
 		}
+		if section == "remote" {
+			for _, key := range sortedKeys(entries) {
+				on, ok := entries[key].(bool)
+				switch {
+				case key != "sessions":
+					problems = append(problems, fmt.Sprintf("remote.%s: no such setting; expected sessions", key))
+				case !ok:
+					problems = append(problems, "remote.sessions: expected true or false")
+				default:
+					c.Remote = on
+				}
+			}
+			continue
+		}
 		controls, ok := c.Controls[section]
 		if !ok {
-			problems = append(problems, fmt.Sprintf("[%s]: no such section; expected [keys], [dial], [stick], [terminal] or [pad]", section))
+			problems = append(problems, fmt.Sprintf("[%s]: no such section; expected [keys], [dial], [stick], [terminal], [pad] or [remote]", section))
 			continue
 		}
 		for _, control := range sortedKeys(entries) {

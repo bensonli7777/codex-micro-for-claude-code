@@ -10,6 +10,9 @@
 //	POST /sessions/{id}/ask      wait for the pad to answer the session's
 //	                             permission prompt: {"answer": "allow"},
 //	                             "deny", or null once the prompt is gone
+//	POST /sessions/{id}/question have the agent keys answer the session's
+//	                             question dialog (Question); {"count": 0}
+//	                             once it is answered
 //	GET  /status                 the pad and each session, for doctor
 package daemon
 
@@ -28,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dustinwdev/codex-micro-for-claude-code/internal/claude"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/config"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/desktop"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/pad"
@@ -47,6 +51,8 @@ const (
 	Awaiting = "awaiting" // on a permission prompt
 	Unread   = "unread"   // finished, with an answer not yet looked at
 	Error    = "error"
+	// Its turn is over, but background work it started still runs.
+	Background = "background"
 )
 
 // Endpoint is where the plugin reaches the daemon: a Unix socket, or on
@@ -90,6 +96,14 @@ type Session struct {
 	slot    int       // -1 for none
 	since   time.Time // when it entered its state
 	started time.Time // when you last started a turn in it
+	seen    bool      // in the background: looked at, so the answer behind it is read
+
+	// The session's question dialog, while the agent keys answer it.
+	question *Question
+
+	// The Claude app's id for the session (local_…) once found, and the
+	// Claude Code id it was found by.
+	appID, appIDOf string
 
 	// Where keys go: a pane (see terminals) or a desktop window. And the
 	// desktop window around it, to raise it and to tell when it has focus.
@@ -130,14 +144,25 @@ type Daemon struct {
 	log        *log.Logger
 	dirty      chan struct{} // the lights need sending
 	exit       func()        // ends the process, to make way for another daemon
+	remoteAPI  remoteAPI     // Claude's servers, for sessions on other computers
+
+	// The Claude app: its ids for the sessions it runs, and which one its
+	// window turns to.
+	appSessions func() map[string]string
+	followApp   func(ctx context.Context, onSession func(id string))
 
 	mu          sync.Mutex // guards everything below
 	sessions    map[string]*Session
 	device      *pad.Device
 	info        DeviceInfo
-	notAllowed  bool     // macOS keeps the pad from this daemon
-	focused     *Session // the session whose window has focus
-	last        *Session // the session a control last went to
+	notAllowed  bool                      // macOS keeps the pad from this daemon
+	focused     *Session                  // the session whose window has focus
+	last        *Session                  // the session a control last went to
+	asking      *Session                  // the session that asked a question last
+	appFront    string                    // the session the Claude app shows: its id there, "" for none
+	appKnown    bool                      // whether the Claude app has said which it shows
+	remotes     map[string]*remoteSession // sessions on other computers, by Claude's id
+	remoteSeen  time.Time                 // when Claude's servers last answered
 	config      config.Config
 	configStamp int64
 	controls    // the pad's controls, mid-gesture
@@ -160,6 +185,10 @@ func New(version, dir string, origin Origin, d desktop.Desktop, logger *log.Logg
 		dirty:       make(chan struct{}, 1),
 		exit:        func() { os.Exit(0) },
 		sessions:    map[string]*Session{},
+		remotes:     map[string]*remoteSession{},
+		remoteAPI:   claude.New(version),
+		appSessions: desktop.AppSessions,
+		followApp:   desktop.FollowClaudeApp,
 		config:      c,
 		configStamp: config.Modified(path),
 		controls:    newControls(),
@@ -178,7 +207,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	go d.deviceLoop(ctx)
 	go d.lightsLoop(ctx)
 	go d.reapLoop(ctx)
+	go d.remoteLoop(ctx)
 	go d.desktop.Follow(ctx, d.onFocus)
+	go d.followApp(ctx, d.onAppFocus)
 	go func() {
 		<-ctx.Done()
 		server.Close()
@@ -197,6 +228,7 @@ func (d *Daemon) handler() http.Handler {
 	mux.HandleFunc("POST /attach", d.handleAttach)
 	mux.HandleFunc("POST /sessions/{id}/state", d.handleState)
 	mux.HandleFunc("POST /sessions/{id}/ask", d.handleAsk)
+	mux.HandleFunc("POST /sessions/{id}/question", d.handleQuestion)
 	mux.HandleFunc("GET /status", d.handleStatus)
 	if d.endpoint.Token == "" {
 		return mux
@@ -273,13 +305,31 @@ func (d *Daemon) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	s := d.sessions[r.PathValue("id")]
+	cleared := false
 	if s != nil {
 		if body.Claude != "" {
+			cleared = s.claude != body.Claude
 			s.claude = body.Claude
 		}
-		d.setState(s, body.State, false)
+		switch {
+		case (body.State == Unread || body.State == Error) && d.appIn(s):
+			// Finished while the Claude app shows it: read as it comes.
+			d.setState(s, Idle, true)
+		case body.State == Unread && s.state == Background && s.seen:
+			// Its answer was looked at while it worked in the background.
+			d.setState(s, Idle, true)
+		default:
+			d.setState(s, body.State, false)
+			if body.State == Background && d.appIn(s) {
+				// Shown in the Claude app as its turn ends: the answer is read.
+				s.seen = true
+			}
+		}
 	}
 	d.mu.Unlock()
+	if cleared {
+		go d.findAppIDs()
+	}
 	if s == nil {
 		http.Error(w, "no such session", http.StatusNotFound)
 		return
@@ -318,6 +368,54 @@ func (d *Daemon) handleAsk(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, map[string]*string{"answer": answer})
 }
 
+// Question is a question dialog the agent keys answer: how many options it
+// has, on the row of four from its first key (A), and those ticked.
+type Question struct {
+	Count  int   `json:"count"`
+	Ticked []int `json:"ticked"`
+}
+
+// The agent keys a question takes: the row of four under the top two, A on
+// its first.
+const (
+	firstOption = 2
+	mostOptions = slots - firstOption
+)
+
+func (d *Daemon) handleQuestion(w http.ResponseWriter, r *http.Request) {
+	var q Question
+	if json.NewDecoder(r.Body).Decode(&q) != nil || q.Count < 0 || q.Count > mostOptions {
+		http.Error(w, "bad question", http.StatusBadRequest)
+		return
+	}
+	d.findAppIDs()
+	d.mu.Lock()
+	s := d.sessions[r.PathValue("id")]
+	if s != nil {
+		d.setQuestion(s, &q)
+	}
+	d.mu.Unlock()
+	if s == nil {
+		http.Error(w, "no such session", http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// setQuestion has the agent keys answer a session's question, or stop with
+// none (or a count of 0). The caller holds d.mu.
+func (d *Daemon) setQuestion(s *Session, q *Question) {
+	if q != nil && q.Count > 0 {
+		s.question, d.asking = q, s
+	} else {
+		s.question = nil
+		if d.asking == s {
+			d.asking = nil
+		}
+	}
+	d.relight()
+}
+
 // dropAsk ends a session's wait on the pad unanswered. The caller holds d.mu.
 func (d *Daemon) dropAsk(s *Session) {
 	if s.ask != nil {
@@ -342,15 +440,25 @@ type SessionStatus struct {
 	State   string `json:"state"`
 	Window  string `json:"window,omitempty"`
 	Focused bool   `json:"focused"`
+	Remote  string `json:"remote,omitempty"` // the title of a session on another computer
 }
 
 func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	d.mu.Lock()
 	st := Status{Version: d.version, Device: d.info, Desktop: d.desktop.Name(), Sessions: []SessionStatus{}}
+	front, _ := d.viewing()
 	for _, s := range d.sessions {
 		st.Sessions = append(st.Sessions, SessionStatus{
-			PID: s.pid, CWD: s.cwd, Key: keyOf(s), State: s.state, Window: s.window, Focused: s == d.focused,
+			PID: s.pid, CWD: s.cwd, Key: keyOf(s), State: s.state, Window: s.window, Focused: s == front,
 		})
+	}
+	for _, r := range d.remotes {
+		var key *int
+		if r.slot >= 0 {
+			key = new(int)
+			*key = r.slot + 1
+		}
+		st.Sessions = append(st.Sessions, SessionStatus{Key: key, State: r.state, Remote: r.title})
 	}
 	d.mu.Unlock()
 	reply(w, http.StatusOK, st)
@@ -426,6 +534,7 @@ func (d *Daemon) attach(hello Hello) *Session {
 
 	d.log.Println("attach", s.pid, "key", keyName(s), s.cwd)
 	go d.windowOf(s)
+	go d.findAppIDs()
 	return s
 }
 
@@ -449,20 +558,29 @@ func (d *Daemon) remove(s *Session) {
 	if d.last == s {
 		d.last = nil
 	}
+	if d.asking == s {
+		d.asking = nil
+	}
 }
 
 // freeSlot is the key a session asks for, when free, else the first free key,
-// else -1. The caller holds d.mu.
+// else -1. A session on another computer gives up its key for it, if need
+// be. The caller holds d.mu.
 func (d *Daemon) freeSlot(wanted *int) int {
 	used := map[int]bool{}
 	for _, s := range d.sessions {
 		used[s.slot] = true
 	}
 	if wanted != nil && *wanted >= 0 && *wanted < slots && !used[*wanted] {
+		d.unseatRemote(*wanted)
 		return *wanted
+	}
+	if open := d.openSlot(); open >= 0 {
+		return open
 	}
 	for i := range slots {
 		if !used[i] {
+			d.unseatRemote(i)
 			return i
 		}
 	}
@@ -506,8 +624,14 @@ func (d *Daemon) setState(s *Session, state string, tell bool) {
 	if s.state == Awaiting {
 		// Answered some other way, or gone.
 		d.dropAsk(s)
+		if s.question != nil {
+			d.setQuestion(s, nil)
+		}
 	} else if state == Working {
 		s.started = time.Now()
+	}
+	if state == Background {
+		s.seen = false
 	}
 	s.state, s.since = state, time.Now()
 	if tell {

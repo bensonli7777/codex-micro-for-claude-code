@@ -108,3 +108,16 @@ func TestLoadReadsThePadChannel(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadReadsTheRemoteSwitch(t *testing.T) {
+	c, problems := Load(write(t, "[remote]\nsessions = true\n"))
+	if problems != nil || !c.Remote {
+		t.Errorf("Load = %v, %v", c.Remote, problems)
+	}
+	for _, text := range []string{"[remote]\nsessions = \"yes\"\n", "[remote]\nsession = true\n"} {
+		c, problems := Load(write(t, text))
+		if len(problems) != 1 || c.Remote {
+			t.Errorf("Load(%q) = %v, %v", text, c.Remote, problems)
+		}
+	}
+}

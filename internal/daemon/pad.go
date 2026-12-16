@@ -40,6 +40,9 @@ var looks = map[string]look{
 	Unread:   {0x00FF4C, effectSolid},
 	Awaiting: {0xFF6D00, effectBreath},
 	Error:    {0xFF0033, effectSolid},
+	// Purple, steady: busy, as blue is, and its strong red keeps it apart
+	// from blue on the pad's LEDs. A pulse is for waiting on you.
+	Background: {0xAA00FF, effectSolid},
 }
 
 // appName names an app bundle the way System Settings lists it.
@@ -182,15 +185,7 @@ func (d *Daemon) lightsLoop(ctx context.Context) {
 
 		d.mu.Lock()
 		device := d.device
-		want := map[int]look{}
-		for i := range slots {
-			want[i] = look{0, effectOff}
-		}
-		for _, s := range d.sessions {
-			if s.slot >= 0 {
-				want[s.slot] = looks[s.state]
-			}
-		}
+		want := d.wanted()
 		d.mu.Unlock()
 		if device == nil {
 			continue
@@ -237,6 +232,58 @@ func (d *Daemon) lightsLoop(ctx context.Context) {
 		failures = 0
 		for _, p := range params {
 			lit[p.ID] = want[p.ID]
+		}
+	}
+}
+
+// wanted is what each key should show: its session's state, or while the
+// session in front of you asks a question, the question. The caller holds
+// d.mu.
+func (d *Daemon) wanted() map[int]look {
+	want := map[int]look{}
+	for i := range slots {
+		want[i] = look{0, effectOff}
+	}
+	for _, r := range d.remotes {
+		if r.slot >= 0 {
+			want[r.slot] = looks[r.state]
+		}
+	}
+	for _, s := range d.sessions {
+		if s.slot >= 0 {
+			want[s.slot] = looks[s.state]
+		}
+	}
+	if s := d.questioning(); s != nil {
+		showQuestion(want, s.question)
+	} else if r := d.remoteAsking(); r != nil {
+		showQuestion(want, r.answering.question())
+	}
+	return want
+}
+
+// How the agent keys show a question dialog they answer.
+var (
+	questionOption = look{0x00E5FF, effectSolid} // an option: press to pick it
+	questionTicked = look{0x00FF4C, effectSolid} // a ticked option
+)
+
+// showQuestion lays a question over the row of four agent keys, its options
+// in order from A on the first; the rest of the row goes dark until it is
+// answered. The top two keys go on showing their sessions.
+func showQuestion(want map[int]look, q *Question) {
+	ticked := map[int]bool{}
+	for _, i := range q.Ticked {
+		ticked[i] = true
+	}
+	for i := range mostOptions {
+		switch {
+		case i < q.Count && ticked[i]:
+			want[firstOption+i] = questionTicked
+		case i < q.Count:
+			want[firstOption+i] = questionOption
+		default:
+			want[firstOption+i] = look{0, effectOff}
 		}
 	}
 }

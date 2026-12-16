@@ -34,7 +34,8 @@ type Desktop interface {
 	// can't name.
 	Raise(pid int) bool
 	// Show brings forward a Claude Code session the Claude app runs, by the
-	// session's id.
+	// session's id, or one on another computer in the app's viewer for it,
+	// by the id Claude's servers give it.
 	Show(sessionID string) bool
 	// Open runs argv in a new window of the terminal app near runs under.
 	Open(cwd string, argv []string, near int) bool

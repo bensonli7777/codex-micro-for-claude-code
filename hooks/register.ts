@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Hint, Reported, State } from '../types'
+import type { Asking, Hint, Reported, State } from '../types'
 
 type DeviceInfo = {
   connected: boolean
@@ -27,11 +27,20 @@ type Message =
 type Action =
   | { action: 'command'; command: string; args: string }
   | { action: 'text'; text: string; submit: boolean }
-  | { action: 'submit' | 'interrupt' | 'fork' | 'effort-up' | 'effort-down' }
+  | { action: 'submit' | 'interrupt' | 'fork' | 'archive' | 'effort-up' | 'effort-down' }
+  /** A key of the row pressed while it answers a question: its option, A as 0. */
+  | { action: 'pick'; option: number }
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const DEFAULT_EFFORT = 'high'
 const LOW_BATTERY = 15
+/** The Claude app's MCP server for its sessions: archiving one, among others. */
+const APP_SESSIONS = 'ccd_session_mgmt'
+/**
+ * How long background work that has ended waits for the turn its
+ * notification usually starts, before the key shows the work is over.
+ */
+const TURN_GRACE_MS = 3000
 
 const session: {
   isActive: boolean
@@ -39,6 +48,10 @@ const session: {
   state: State
   turnId: string | undefined
   effort: string | undefined
+  /** The ids of the background work in flight: as this turn's Stop listed it, less what has ended since. */
+  tasks: string[]
+  /** An answer waits, unread, behind the background work. */
+  answered: boolean
   /** Where the daemon takes this session's state, once attached. */
   daemon: { session: string; endpoint: Endpoint } | undefined
   /** The pad problem last shown, so each is shown once. */
@@ -50,6 +63,8 @@ const session: {
   state: 'idle',
   turnId: undefined,
   effort: undefined,
+  tasks: [],
+  answered: false,
   daemon: undefined,
   problem: undefined,
   sent: Promise.resolve(),
@@ -57,6 +72,28 @@ const session: {
 
 const hint = atom({ plugin: 'codex-micro', key: 'hint' } as const, null as Hint)
 const reported = atom({ plugin: 'codex-micro', key: 'reported' } as const, null as Reported | null)
+const asking = atom({ plugin: 'codex-micro', key: 'asking' } as const, null as Asking)
+
+/** The most options the agent keys answer: the pad's row of four, A to D. */
+const MOST_OPTIONS = 4
+
+/** A choice question of an AskUserQuestion call, as far as the keys answer it. */
+type Question = { question: string; header: string; labels: string[]; isMulti: boolean }
+
+/** A question dialog the agent keys are answering, and where it stands. */
+type Answering = {
+  questions: Question[]
+  /** The question at hand. */
+  index: number
+  ticked: Set<number>
+  /** Question text to the label picked, labels comma-joined for a multi-select. */
+  answers: Record<string, string>
+  /** Wakes the wait for a key, with its option. */
+  pick: ((option: number) => void) | undefined
+}
+
+/** The question dialog this session's agent keys answer, while one is up. */
+let answering: Answering | undefined
 
 let windowsProgram: Promise<string> | undefined
 
@@ -90,7 +127,13 @@ function show($: EngineInterface, line: Hint) {
 }
 
 function remember($: EngineInterface) {
-  const value: Reported = { state: session.state, turnId: session.turnId ?? null, effort: session.effort ?? null }
+  const value: Reported = {
+    state: session.state,
+    turnId: session.turnId ?? null,
+    effort: session.effort ?? null,
+    tasks: session.tasks,
+    answered: session.answered,
+  }
   update($, reported, () => value).catch(() => undefined)
 }
 
@@ -108,7 +151,9 @@ function report($: EngineInterface, state: State, force = false) {
   }
   session.sent = session.sent.then(async () => {
     // The id goes along each time: /clear changes it.
-    const body = JSON.stringify({ state, claude_session: await $.session.id() })
+    // Unloaded meanwhile, the id is gone: the state still goes.
+    const id = await $.session.id().catch(() => undefined)
+    const body = JSON.stringify({ state, claude_session: id })
     await call($, daemon, 'state', body).catch(() => undefined)
   })
 }
@@ -120,6 +165,49 @@ function call($: EngineInterface, daemon: { session: string; endpoint: Endpoint 
   return 'socket' in e
     ? $.http.fetch(`http://codex-micro${path}`, { method: 'POST', body, socketPath: e.socket })
     : $.http.fetch(`${e.url}${path}`, { method: 'POST', body, headers: { authorization: `Bearer ${e.token}` } })
+}
+
+/**
+ * The ids of the background work a Stop lists in flight: commands, Monitors,
+ * subagents, workflows. A scheduled cron (`session_crons`) does nothing until
+ * it fires, so it doesn't count.
+ */
+function inFlight(e: unknown): string[] {
+  const tasks = (e as { background_tasks?: unknown } | null)?.background_tasks
+  return Array.isArray(tasks)
+    ? tasks.map(t => (t as { id?: unknown } | null)?.id).filter((id): id is string => typeof id === 'string')
+    : []
+}
+
+/**
+ * The ids of the background work a task notification says has ended: one with
+ * a `<status>`, which a Monitor's events lack.
+ */
+function endedTasks(text: string): string[] {
+  if (!text.trimStart().startsWith('<task-notification>') || !text.includes('<status>')) {
+    return []
+  }
+  return [...text.matchAll(/<task-id>([^<]+)<\/task-id>/g)].map(m => m[1] ?? '')
+}
+
+/**
+ * Keeps the background work in flight. Once none is left while the key shows
+ * it, the key shows how the turn before it ended: unread or idle. Work that
+ * ends usually starts a turn at once with its notification, so that waits a
+ * moment, and gives way to a turn that starts.
+ */
+async function track($: EngineInterface, tasks: string[]) {
+  session.tasks = tasks
+  remember($)
+  if (session.state !== 'background' || tasks.length > 0) {
+    return
+  }
+  await $.clock.sleep(TURN_GRACE_MS)
+  if (session.state === 'background' && session.tasks.length === 0) {
+    const answered = session.answered
+    session.answered = false
+    report($, answered ? 'unread' : 'idle')
+  }
 }
 
 /**
@@ -141,6 +229,153 @@ async function askPad($: EngineInterface): Promise<'allow' | 'deny' | null> {
   return null
 }
 
+/**
+ * The questions of an AskUserQuestion call when the agent keys can answer every
+ * one, else null (a free-text or number question is left to the dialog).
+ */
+function choiceQuestions(input: unknown): Question[] | null {
+  const asked = (input as { questions?: unknown } | null)?.questions
+  if (!Array.isArray(asked) || asked.length === 0) {
+    return null
+  }
+  const questions: Question[] = []
+  for (const q of asked) {
+    const { question, header, options, multiSelect } = (q ?? {}) as Record<string, unknown>
+    const labels = Array.isArray(options) ? options.map(o => (o as { label?: unknown } | null)?.label) : []
+    const isChoice = labels.length > 0 && labels.length <= MOST_OPTIONS && labels.every(l => typeof l === 'string')
+    if (typeof question !== 'string' || !isChoice) {
+      return null
+    }
+    questions.push({
+      question,
+      header: typeof header === 'string' ? header : '',
+      labels: labels as string[],
+      isMulti: multiSelect === true,
+    })
+  }
+  return questions
+}
+
+/** Who asks, in words: "[1/2] Library". */
+function asker(at: NonNullable<Asking>) {
+  return [at.step === '' ? '' : `[${at.step}]`, at.header].filter(s => s !== '').join(' ')
+}
+
+/** Which keys do what, in words: the row's lit keys, named as the dialog names its options. */
+function keysHelp(at: NonNullable<Asking>) {
+  const last = String.fromCharCode(65 + at.count - 1)
+  const keys = at.count === 1 ? 'A' : `A–${last}`
+  return at.isMulti ? `lit keys (${keys}) tick, ✓ answers` : `press a lit key (${keys}) to answer`
+}
+
+/**
+ * Shows the question the agent keys answer: its options lit on the pad (the
+ * desktop app draws its dialog once, and a line above it never again), and
+ * in a line above the dialog. A toast says which keys as a question comes up
+ * (`isNew`). Nothing once it is answered.
+ */
+function drawQuestion($: EngineInterface, isNew = false) {
+  const p = answering
+  const q = p?.questions[p.index]
+  let value: Asking = null
+  if (p !== undefined && q !== undefined) {
+    const ticked = [...p.ticked].sort((a, b) => a - b)
+    value = {
+      step: p.questions.length > 1 ? `${p.index + 1}/${p.questions.length}` : '',
+      header: q.header,
+      count: q.labels.length,
+      isMulti: q.isMulti,
+      ticked: ticked.map(i => q.labels[i] ?? ''),
+    }
+    if (isNew) {
+      $.ui.toast(`🎛 ${asker(value)}: ${keysHelp(value)}`)
+    }
+  }
+  update($, asking, () => value).catch(() => undefined)
+  const lit =
+    p !== undefined && q !== undefined
+      ? { count: q.labels.length, ticked: [...p.ticked].sort((a, b) => a - b) }
+      : { count: 0 }
+  const daemon = session.daemon
+  if (daemon !== undefined) {
+    // In order, after the state.
+    session.sent = session.sent
+      .catch(() => undefined)
+      .then(() => call($, daemon, 'question', JSON.stringify(lit)).catch(() => undefined))
+  }
+}
+
+/**
+ * Takes a key on the question at hand: an option's key picks it, or on a
+ * multi-select ticks it; there the check key (`option` undefined) answers
+ * with what is ticked. The check key waits for a pick on a single choice.
+ * True once every question is answered.
+ */
+function take(p: Answering, option: number | undefined): boolean {
+  const q = p.questions[p.index]
+  if (q === undefined) {
+    return true
+  }
+  let picked: number[]
+  if (option !== undefined && option < q.labels.length) {
+    if (q.isMulti) {
+      if (!p.ticked.delete(option)) {
+        p.ticked.add(option)
+      }
+      return false
+    }
+    picked = [option]
+  } else {
+    if (!q.isMulti || p.ticked.size === 0) {
+      return false
+    }
+    picked = [...p.ticked].sort((a, b) => a - b)
+  }
+  p.answers[q.question] = picked.map(i => q.labels[i]).join(', ')
+  p.index++
+  p.ticked = new Set()
+  return p.index >= p.questions.length
+}
+
+/**
+ * Answers a question dialog from the pad: each option lit on the row of four
+ * agent keys, A first, pressed to pick it; the check key answers a
+ * multi-select, the cross dismisses. The dialog stays up and answers from the keyboard meanwhile, as
+ * a permission prompt does. Resolves to the answers, 'deny', or null once the
+ * dialog was answered on screen.
+ */
+async function answerFromPad($: EngineInterface, questions: Question[]): Promise<Record<string, string> | 'deny' | null> {
+  const p: Answering = { questions, index: 0, ticked: new Set(), answers: {}, pick: undefined }
+  answering = p
+  drawQuestion($, true)
+  try {
+    let keys = askPad($)
+    for (;;) {
+      const pressed = new Promise<{ option: number }>(resolve => (p.pick = option => resolve({ option })))
+      const got = await Promise.race([keys, pressed])
+      if (got === null || got === 'deny') {
+        return got
+      }
+      const at = p.index
+      const option = got === 'allow' ? undefined : got.option
+      if (take(p, option)) {
+        return p.answers
+      }
+      if (got === 'allow') {
+        keys = askPad($)
+      }
+      if (option !== undefined || p.index !== at) {
+        drawQuestion($, p.index !== at)
+      }
+    }
+  } finally {
+    if (answering === p) {
+      answering = undefined
+    }
+    drawQuestion($)
+  }
+}
+
 /** On (re)connecting: send the state again, or after a reload, the one before it. */
 async function resync($: EngineInterface) {
   if (session.hasReported) {
@@ -151,7 +386,11 @@ async function resync($: EngineInterface) {
   if (before !== null && !session.hasReported) {
     session.turnId = before.turnId ?? undefined
     session.effort = before.effort ?? undefined
-    report($, before.state, true)
+    session.tasks = before.tasks ?? []
+    session.answered = before.answered ?? false
+    // Its background work ended as the plugin reloaded: how the turn before it ended.
+    const isOver = before.state === 'background' && session.tasks.length === 0
+    report($, isOver ? (session.answered ? 'unread' : 'idle') : before.state, true)
   }
 }
 
@@ -178,6 +417,9 @@ function stepEffort(current: string | undefined, step: number) {
 
 async function act($: EngineInterface, m: Action) {
   switch (m.action) {
+    case 'pick':
+      answering?.pick?.(m.option)
+      return
     case 'command':
       await $.command.run({ command: m.command, args: m.args })
       return
@@ -216,6 +458,22 @@ async function act($: EngineInterface, m: Action) {
       const cwd = await $.session.cwd()
       await $.process.run([await program($), 'launch', cwd, 'claude', '--resume', id, '--fork-session'])
       $.ui.toast('Forked into a new terminal')
+      return
+    }
+    case 'archive': {
+      // The Claude app archives it, by its own rules: it may ask first, and
+      // it says why when it won't (a turn still running, say).
+      const result = await $.mcp
+        .call(APP_SESSIONS, 'archive_session', { session_id: 'self', reason: 'Archived from the Codex Micro' })
+        .catch(() => null)
+      if (result === null) {
+        $.ui.toast('Codex Micro: only a session the Claude app runs can be archived')
+        return
+      }
+      const said = result.content.map(block => block.text ?? '').join(' ').trim()
+      if (result.isError || said !== '') {
+        $.ui.toast(`Codex Micro: ${said || 'not archived'}`)
+      }
       return
     }
   }
@@ -305,21 +563,32 @@ export const register: Register = on => {
     $.command
       .register({ name: 'codex-micro', description: 'Check the Codex Micro setup and show its status' })
       .catch(() => undefined)
-    if (e.isInteractive) {
+    // A reload runs this again, but no client attaches again: a session the
+    // desktop app or a phone already draws keeps its key by the roster.
+    if (e.isInteractive || (await $.session.surfaces()).length > 0) {
       start($)
     }
     return started
   })
 
   // The desktop app runs sessions through the SDK, which start without a
-  // person at them: one is there once the app attaches to draw.
+  // person at them: one is there once a client attaches to draw. Any surface
+  // counts, so a phone on Remote Control (`mobile`) takes a key as the desktop
+  // app does.
   on('session.attach', async ($, e, next) => {
     const attached = await next(e)
-    if (e.surface === 'desktop') {
-      start($)
-    }
+    start($)
     return attached
   })
+
+  // A Remote Control prompt (origin `bridge`) means a person is driving this
+  // session from another device, even one that never attached to draw.
+  on('session.receive', ($, e, next) => {
+    if (e.origin.kind === 'bridge' && e.agentId === undefined) {
+      start($)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'codex-micro' }, async $ => {
     const { stdout, stderr } = await $.process.run([await program($), 'doctor'], { timeoutMs: 120000 })
@@ -329,6 +598,9 @@ export const register: Register = on => {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) {
       session.turnId = e.turnId
+      // Its Stop lists the background work again, whichever turn started it.
+      session.tasks = []
+      session.answered = false
       report($, 'working')
     }
     return next(e)
@@ -337,6 +609,21 @@ export const register: Register = on => {
   // The pad's check and cross answer the prompt here, in any terminal or app.
   on('classic.PermissionRequest', async ($, e, next) => {
     report($, 'awaiting')
+    // A question dialog is a permission prompt too: the agent keys pick its
+    // answers, handed back as the tool's `answers`, the way an SDK host does.
+    if (e.tool_name === 'AskUserQuestion') {
+      const questions = choiceQuestions(e.tool_input)
+      const picked = questions === null ? null : await answerFromPad($, questions).catch(() => null)
+      if (picked === 'deny') {
+        return { decision: { behavior: 'deny', message: 'Dismissed from the Codex Micro', interrupt: true } }
+      }
+      if (picked !== null) {
+        report($, 'working')
+        const input = (e.tool_input ?? {}) as Record<string, unknown>
+        return { decision: { behavior: 'allow', updatedInput: { ...input, answers: picked } } }
+      }
+      return next(e)
+    }
     const answer = await askPad($).catch(() => null)
     if (answer === 'allow') {
       report($, 'working')
@@ -360,17 +647,41 @@ export const register: Register = on => {
   on('turn.complete', ($, e, next) => {
     if (e.agentId === undefined) {
       session.turnId = undefined
-      report($, e.reason === 'answer' ? 'unread' : e.reason === 'aborted' ? 'idle' : 'error')
+      if (e.reason === 'answer' && session.tasks.length > 0) {
+        // Still busy, in the background: its answer waits behind it.
+        session.answered = true
+        report($, 'background')
+      } else {
+        // An interrupted turn runs no Stop, so the work it leaves is not known.
+        report($, e.reason === 'answer' ? 'unread' : e.reason === 'aborted' ? 'idle' : 'error')
+      }
     }
     return next(e)
   })
 
   // The effort each turn ran at, so the dial steps from the current level.
+  // And the background work in flight as the turn ends, ahead of turn.complete.
   on('classic.Stop', ($, e, next) => {
     const level = (e as { effort?: { level?: string } }).effort?.level
     if (level !== undefined) {
       session.effort = level
-      remember($)
+    }
+    void track($, inFlight(e)).catch(() => undefined)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A subagent's Stop lists the session's background work too, itself aside.
+  on('classic.SubagentStop', ($, e, next) => {
+    void track($, inFlight(e).filter(id => id !== e.agent_id)).catch(() => undefined)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Background work that ends queues its notification, whether or not a turn
+  // follows (one stopped from the tasks list starts none).
+  on('session.append', { door: 'queue' }, ($, e, next) => {
+    const ended = endedTasks(e.message.content.map(block => (typeof block.text === 'string' ? block.text : '')).join(''))
+    if (ended.some(id => session.tasks.includes(id))) {
+      void track($, session.tasks.filter(id => !ended.includes(id))).catch(() => undefined)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -379,8 +690,34 @@ export const register: Register = on => {
   on('prompt.edit', ($, e, next) => {
     if (session.state === 'unread' || session.state === 'error') {
       report($, 'idle')
+    } else if (session.state === 'background' && session.answered) {
+      session.answered = false
+      remember($)
     }
     return next(e)
+  })
+
+  // Above a question dialog the agent keys answer: which keys do what.
+  on('ui.render', { component: 'AskUserQuestion' }, async ($, e, next) => {
+    const at = await read($, asking)
+    if (at === null) {
+      return next(e)
+    }
+    const node = await next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const rows = [
+      Text({
+        children: [
+          Text({ dimColor: true, children: `Codex Micro ${asker(at)}: ` }),
+          Text({ bold: true, children: keysHelp(at) }),
+        ],
+      }),
+    ]
+    if (at.isMulti && at.ticked.length > 0) {
+      rows.push(Text({ dimColor: true, children: `Ticked: ${at.ticked.join(', ')}` }))
+    }
+    rows.push(Text({ dimColor: true, children: '✗ dismisses' }))
+    return Box({ flexDirection: 'column', children: [...rows, node] })
   })
 
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {

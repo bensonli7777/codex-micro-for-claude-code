@@ -76,10 +76,13 @@ func (d *Daemon) onKey(key string, act int) {
 		if assigning {
 			d.assigned = true
 		}
+		picked := !assigning && d.pick(slot)
 		d.mu.Unlock()
-		if assigning {
+		switch {
+		case picked:
+		case assigning:
 			d.assign(slot)
-		} else {
+		default:
 			go d.jump(slot)
 		}
 	case key == "ENC_CW" && act == 2:
@@ -287,6 +290,8 @@ func (d *Daemon) run(a config.Action) {
 		d.answer(a.Name == "approve")
 	case a.Name == "fast" || a.Name == "voice":
 		d.do("command", "command", a.Name, "args", "")
+	case a.Name == "archive":
+		d.archive()
 	case a.Name == "cycle-mode":
 		d.pressTarget(keys.Chord{Mods: []string{"shift"}, Key: "tab"})
 	case a.Name == "attention":
@@ -307,6 +312,33 @@ func (d *Daemon) run(a config.Action) {
 	}
 }
 
+// archive archives the session the Claude app shows: one here archives
+// itself through the app, one elsewhere is archived through Claude's
+// servers. Only that one: archiving goes by what is on screen, never by the
+// session a control last went to.
+func (d *Daemon) archive() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, s := range d.sessions {
+		if d.appIn(s) {
+			d.log.Println("session", s.pid, "archive")
+			d.tell(s, map[string]any{"type": "action", "action": "archive"})
+			return
+		}
+	}
+	for _, r := range d.remotes {
+		if d.appShows(r.id) {
+			d.archiveRemote(r)
+			return
+		}
+	}
+	d.log.Println("archive: the Claude app shows no session")
+	if s := d.target(); s != nil {
+		d.send(s, map[string]any{"type": "notice",
+			"text": "Codex Micro: open the session to archive in the Claude app, then press the key"})
+	}
+}
+
 func (d *Daemon) pressTarget(c keys.Chord) {
 	d.mu.Lock()
 	s := d.target()
@@ -314,6 +346,31 @@ func (d *Daemon) pressTarget(c keys.Chord) {
 	if s != nil {
 		d.press(s, c)
 	}
+}
+
+// pick answers the question the agent keys show with the option on a key of
+// its row: true when the key was in the row, which the question holds until
+// it is answered (a dark key there does nothing). The question may be one a
+// session elsewhere asks. The caller holds d.mu.
+func (d *Daemon) pick(slot int) bool {
+	s := d.questioning()
+	option := slot - firstOption
+	if option < 0 || option >= mostOptions {
+		return false
+	}
+	if s == nil {
+		r := d.remoteAsking()
+		if r == nil {
+			return false
+		}
+		d.takeRemote(r, option)
+		return true
+	}
+	if option < s.question.Count {
+		d.log.Println("session", s.pid, "question: option", string(rune('A'+option)))
+		d.tell(s, map[string]any{"type": "action", "action": "pick", "option": option})
+	}
+	return true
 }
 
 // mostUrgent is the session that has waited longest on you: for a prompt
@@ -347,6 +404,11 @@ func (d *Daemon) assign(slot int) {
 			o.slot = s.slot
 		}
 	}
+	for _, r := range d.remotes {
+		if r.slot == slot {
+			r.slot = s.slot
+		}
+	}
 	s.slot = slot
 	d.log.Println("session", s.pid, "moved to key", slot+1)
 	d.changed()
@@ -367,7 +429,8 @@ func (d *Daemon) current() *Session {
 	return latest
 }
 
-// jump brings forward the session on a key.
+// jump brings forward the session on a key: one here in its window, one
+// elsewhere in the Claude app.
 func (d *Daemon) jump(slot int) {
 	d.mu.Lock()
 	var s *Session
@@ -376,12 +439,21 @@ func (d *Daemon) jump(slot int) {
 			s = o
 		}
 	}
+	remote := ""
+	for _, r := range d.remotes {
+		if r.slot == slot && slot >= 0 {
+			remote = r.id
+		}
+	}
 	if s != nil {
 		d.last = s
 	}
 	d.mu.Unlock()
-	if s != nil {
+	switch {
+	case s != nil:
 		d.focus(s)
+	case remote != "" && !d.desktop.Show(remote):
+		d.log.Println("remote", remote, "could not be opened in the Claude app")
 	}
 }
 
@@ -413,8 +485,10 @@ func (d *Daemon) cycle(step int) {
 
 // answer answers the permission prompt of the session waiting on you: the
 // focused one, else the one waiting longest. The session's plugin answers it
-// when it waits on the pad; otherwise keys do. With none waiting, deny stops
-// the running turn instead.
+// when it waits on the pad; otherwise keys do. With none waiting here, they
+// go to the question of a session elsewhere in front, if the row answers
+// one: check answers a multi-select, cross dismisses. Else deny stops the
+// running turn instead.
 func (d *Daemon) answer(approve bool) {
 	d.mu.Lock()
 	s := d.focused
@@ -425,6 +499,15 @@ func (d *Daemon) answer(approve bool) {
 				s = o
 			}
 		}
+	}
+	if r := d.remoteAsking(); s == nil && r != nil {
+		if approve {
+			d.takeRemote(r, -1)
+		} else {
+			d.sendRemote(r, nil)
+		}
+		d.mu.Unlock()
+		return
 	}
 	if s == nil {
 		if t := d.target(); !approve && t != nil && t.state == Working {

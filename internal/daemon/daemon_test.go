@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,6 +38,7 @@ func (f *fakeDesktop) record(s string) bool {
 	return true
 }
 func (f *fakeDesktop) Focus(w string) bool               { return f.record("focus " + w) }
+func (f *fakeDesktop) Show(id string) bool               { return f.record("show " + id) }
 func (f *fakeDesktop) Approve(w string) bool             { return f.record("approve " + w) }
 func (f *fakeDesktop) Press(w string, c keys.Chord) bool { return f.record("press " + c.Key + " " + w) }
 func (f *fakeDesktop) Hold(c keys.Chord, down bool) error {
@@ -90,6 +92,7 @@ func newHarness(t *testing.T, configText string) *harness {
 	}
 	fd := &fakeDesktop{}
 	d := New("1.0.0", t.TempDir(), Origin{}, fd, log.New(io.Discard, "", 0))
+	d.appSessions = func() map[string]string { return nil }
 	server := httptest.NewServer(d.handler())
 	t.Cleanup(server.Close)
 	return &harness{t, d, fd, server}
@@ -105,9 +108,20 @@ type client struct {
 
 func (h *harness) attach(pid int, slot *int) *client {
 	h.t.Helper()
+	return h.attachHello(Hello{PID: pid, CWD: "/src", Slot: slot, Version: "1.0.0", Protocol: Protocol})
+}
+
+// attachAs attaches a session Claude Code knows by an id.
+func (h *harness) attachAs(pid int, claudeID string) *client {
+	h.t.Helper()
+	return h.attachHello(Hello{PID: pid, CWD: "/src", Claude: claudeID, Version: "1.0.0", Protocol: Protocol})
+}
+
+func (h *harness) attachHello(hello Hello) *client {
+	h.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.t.Cleanup(cancel)
-	body, _ := json.Marshal(Hello{PID: pid, CWD: "/src", Slot: slot, Version: "1.0.0", Protocol: Protocol})
+	body, _ := json.Marshal(hello)
 	req, _ := http.NewRequestWithContext(ctx, "POST", h.server.URL+"/attach", bytes.NewReader(body))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
@@ -424,5 +438,84 @@ func TestTheCodexKeyAloneSubmitsOnRelease(t *testing.T) {
 	h.daemon.onKey("ACT12", 0)
 	if m := a.next("action"); m["action"] != "submit" {
 		t.Fatalf("got %v", m)
+	}
+}
+
+// question has the agent keys answer a session's question.
+func (h *harness) question(c *client, body string) {
+	h.t.Helper()
+	resp, err := http.Post(h.server.URL+"/sessions/"+c.id+"/question", "application/json", bytes.NewReader([]byte(body)))
+	if err != nil || resp.StatusCode != http.StatusNoContent {
+		h.t.Fatalf("question: %v %v", err, resp)
+	}
+}
+
+// keys is what each agent key should show now.
+func (h *harness) keys() map[int]look {
+	h.daemon.mu.Lock()
+	defer h.daemon.mu.Unlock()
+	return h.daemon.wanted()
+}
+
+func TestTheRowOfFourShowsAQuestionsOptions(t *testing.T) {
+	h := newHarness(t, "")
+	a := h.attach(101, nil)
+	b := h.attach(102, nil)
+	h.setState(a, Awaiting)
+	off := look{0, effectOff}
+	h.daemon.mu.Lock()
+	bLook := looks[h.daemon.sessions[b.id].state]
+	h.daemon.mu.Unlock()
+
+	// A to C on the row of four; the top two keys go on showing sessions.
+	h.question(a, `{"count":3}`)
+	want := map[int]look{0: looks[Awaiting], 1: bLook, 2: questionOption, 3: questionOption, 4: questionOption, 5: off}
+	if got := h.keys(); !maps.Equal(got, want) {
+		t.Fatalf("keys = %v, want %v", got, want)
+	}
+
+	// A multi-select, A ticked.
+	h.question(a, `{"count":2,"ticked":[0]}`)
+	want = map[int]look{0: looks[Awaiting], 1: bLook, 2: questionTicked, 3: questionOption, 4: off, 5: off}
+	if got := h.keys(); !maps.Equal(got, want) {
+		t.Fatalf("keys = %v, want %v", got, want)
+	}
+
+	// Answered, from the pad or on screen: the keys show the sessions again.
+	h.setState(a, Working)
+	want = map[int]look{0: looks[Working], 1: bLook, 2: off, 3: off, 4: off, 5: off}
+	if got := h.keys(); !maps.Equal(got, want) {
+		t.Fatalf("keys = %v, want %v", got, want)
+	}
+
+	// And a count of 0 lets go too.
+	h.setState(a, Awaiting)
+	h.question(a, `{"count":3}`)
+	h.question(a, `{"count":0}`)
+	if got := h.keys()[2]; got != off {
+		t.Fatalf("key 3 = %v, want off", got)
+	}
+}
+
+func TestAKeyOfTheRowPicksAnOption(t *testing.T) {
+	h := newHarness(t, "")
+	a := h.attach(101, nil)
+	h.attach(102, nil)
+	h.setState(a, Awaiting)
+	h.question(a, `{"count":3}`)
+
+	h.daemon.onKey("AG03", 1) // the row's second key: B
+	if m := a.next("action"); m["action"] != "pick" || m["option"] != float64(1) {
+		t.Fatalf("action = %v, want pick of option 1", m)
+	}
+	h.desktop.await(t) // no window was brought forward
+
+	h.daemon.mu.Lock()
+	defer h.daemon.mu.Unlock()
+	if !h.daemon.pick(5) {
+		t.Error("the row's dark fourth key was let through to switch sessions")
+	}
+	if h.daemon.pick(1) {
+		t.Error("a top key was taken by the question")
 	}
 }
