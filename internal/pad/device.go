@@ -57,6 +57,10 @@ type Device struct {
 	closed  bool
 
 	writing sync.Mutex
+	// calling holds each call until it is answered. The pad takes one at a
+	// time: a second sent while it still answers the first goes unanswered,
+	// though the pad may still carry it out. The vendor's own kit waits too.
+	calling sync.Mutex
 }
 
 type message struct {
@@ -82,8 +86,11 @@ func Open(f Found, notify func(method string, params json.RawMessage)) (*Device,
 // Lost is closed when the pad goes away or the device is closed.
 func (d *Device) Lost() <-chan struct{} { return d.lost }
 
-// Call makes a JSON-RPC call and returns its result.
+// Call makes a JSON-RPC call and returns its result, once any call before
+// it is answered or has timed out.
 func (d *Device) Call(method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	d.calling.Lock()
+	defer d.calling.Unlock()
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()

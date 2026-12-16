@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"maps"
@@ -20,6 +21,7 @@ import (
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/config"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/desktop"
 	"github.com/dustinwdev/codex-micro-for-claude-code/internal/keys"
+	"github.com/dustinwdev/codex-micro-for-claude-code/internal/pad"
 )
 
 // fakeDesktop finds each session in a window named for its pid, and records
@@ -550,5 +552,41 @@ func TestActionsFlash(t *testing.T) {
 	case got := <-d.flashes:
 		t.Errorf("none flashed %#x", got)
 	default:
+	}
+}
+
+// A flash whose call goes unanswered may still have lit the ring: it goes
+// dark all the same.
+func TestUnansweredFlashGoesDark(t *testing.T) {
+	sent := make(chan int, 8)
+	calls := 0
+	callRing = func(_ *pad.Device, look map[string]zone) error {
+		sent <- look["ambient"].Color
+		if calls++; calls == 1 {
+			return errors.New("v.oai.rgbcfg: no reply in 3s")
+		}
+		return nil
+	}
+	defer func() {
+		callRing = func(device *pad.Device, look map[string]zone) error {
+			_, err := device.Call("v.oai.rgbcfg", look, callFor)
+			return err
+		}
+	}()
+	d := &Daemon{flashes: make(chan int, 1), log: log.New(io.Discard, "", 0), device: &pad.Device{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go d.flashLoop(ctx)
+
+	d.flash(flashColors["approve"])
+	for _, want := range []int{flashColors["approve"], 0} {
+		select {
+		case got := <-sent:
+			if got != want {
+				t.Fatalf("sent %#x, want %#x", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("sent nothing, want %#x", want)
+		}
 	}
 }

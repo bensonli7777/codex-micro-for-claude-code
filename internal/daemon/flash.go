@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"time"
+
+	"github.com/dustinwdev/codex-micro-for-claude-code/internal/pad"
 )
 
 // A press of approve, deny or archive flashes the pad in that action's
@@ -12,6 +14,16 @@ import (
 
 // flashFor is how long a flash shows once the pad has it.
 const flashFor = 400 * time.Millisecond
+
+// unsure stands for a ring that may be lit: a call to it went unanswered,
+// which the pad may still have carried out.
+const unsure = -1
+
+// callRing sends the ring and key backlight a look.
+var callRing = func(device *pad.Device, look map[string]zone) error {
+	_, err := device.Call("v.oai.rgbcfg", look, callFor)
+	return err
+}
 
 // flashColors is the color each action flashes, by its name in config.toml.
 var flashColors = map[string]int{
@@ -54,9 +66,10 @@ func (d *Daemon) flash(color int) {
 }
 
 // flashLoop shows each flash, and turns the ring dark again after it. A
-// flash during another shows at once, for its own full time.
+// flash during another shows at once, for its own full time. Until a call
+// to go dark is answered, the ring may be lit, so it goes again.
 func (d *Daemon) flashLoop(ctx context.Context) {
-	shown := 0          // the color the ring shows, 0 for dark
+	shown := 0          // the color the ring shows, 0 for dark, or unsure
 	var until time.Time // when it goes dark again
 	for {
 		var dark <-chan time.Time
@@ -76,16 +89,16 @@ func (d *Daemon) flashLoop(ctx context.Context) {
 		d.mu.Unlock()
 		switch {
 		case device == nil:
-			shown = 0
+			// Gone, perhaps lit: dark once it is back.
+			until = time.Now().Add(scanEvery)
 			continue
 		case want == shown:
 			until = time.Now().Add(flashFor)
 			continue
 		}
-		if _, err := device.Call("v.oai.rgbcfg", ringLook(want), callFor); err != nil {
+		if err := callRing(device, ringLook(want)); err != nil {
 			d.log.Println("flash failed:", err)
-			// Left lit, it goes dark on the next try.
-			until = time.Now().Add(retryAfter)
+			shown, until = unsure, time.Now().Add(retryAfter)
 			continue
 		}
 		shown, until = want, time.Now().Add(flashFor)
