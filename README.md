@@ -92,8 +92,8 @@ Press a key to bring its session forward. A new session takes the first free key
 | Control | Action |
 | --- | --- |
 | Lightning | toggle fast mode |
-| Check | approve the permission prompt waiting on you |
-| Cross | deny it; with none waiting, stop the running turn |
+| Check | approve the permission prompt waiting on you, or press the first button of the Claude app's next-step box |
+| Cross | deny it, or press the box's second button; with none waiting, stop the running turn |
 | Branch | fork the conversation into a new terminal window |
 | Microphone | toggle Claude Code's voice mode |
 | Codex logo | send what is typed in the prompt |
@@ -105,6 +105,8 @@ Approve and deny go to the session waiting on you, the focused one first, and an
 **Archiving from the pad.** Map a key to `"archive"`, say `fast = "archive"` under `[keys]`, and it archives the session the Claude app shows: only that one, never a session out of sight. One on this computer is archived through the app itself, which may ask you to confirm first and refuses one still working. One on another computer is archived through Claude's servers, as the app does, once it is idle or finished; while it works or waits on you the key leaves it. Either way the app lists it under Archived, to reopen.
 
 **Answering Claude's questions.** While Claude asks you to pick from options, the row of four agent keys answers it: A to D light up from its left, and pressing one picks it. On a multi-select a key ticks its option (green) and the check key answers; the cross dismisses the question. The top two keys go on showing their sessions. With several sessions, the row answers only the session in front of you: a question in another leaves the keys to their sessions until you switch to it, by its key or on screen. To know which session is in front, codex-micro reads the Claude app's own log for the sessions it turns to, and watches Ghostty and iTerm2 windows. A question with no options is left to the keyboard.
+
+**The Claude app's next-step box.** When a turn in the Claude app ends on a question in its next-step box, with buttons under it, the session's key turns amber as for a prompt, and a toast says which key presses which button. The check key presses the first button, the one the box recommends, and the cross the second; with one button alone, the cross puts the question by and the key turns white. A button sends its words as your answer, as the box's own button does; one of the app's own actions, such as committing or opening a pull request, is asked of Claude in words. Answering in the app instead ends the wait.
 
 Under the prompt, each session shows its key and the pad's battery, such as `key 2 · 🔋61% · 1 waiting`.
 

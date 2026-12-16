@@ -7,8 +7,10 @@
 #
 # Actions:
 #
-#   "approve"        answer Yes to the permission prompt waiting on you
-#   "deny"           answer No to it; with none waiting, stop the running turn
+#   "approve"        answer Yes to the permission prompt waiting on you, or
+#                    press the first button of the Claude app's next-step box
+#   "deny"           answer No to it, or press the box's second button; with
+#                    none waiting, stop the running turn
 #   "interrupt"      stop the running turn
 #   "submit"         send what is typed in the prompt box
 #   "fast"           toggle fast mode (/fast)

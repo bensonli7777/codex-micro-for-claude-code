@@ -31,8 +31,8 @@ The six agent keys are not configurable: each shows its session's state and swit
 
 | Action | Effect |
 | --- | --- |
-| `"approve"` | Yes to the permission prompt waiting on the user |
-| `"deny"` | No to it; with none waiting, stop the running turn |
+| `"approve"` | Yes to the permission prompt waiting on the user, or the first button of the Claude app's next-step box |
+| `"deny"` | No to it, or the box's second button; with none waiting, stop the running turn |
 | `"interrupt"` | stop the running turn |
 | `"submit"` | send what is typed in the prompt box |
 | `"fast"`, `"voice"` | toggle fast mode, voice mode |

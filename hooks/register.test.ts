@@ -475,3 +475,138 @@ test('a question with no options is left to the dialog', async ($, on) => {
   expect(reachedDialog).toBe(1)
   daemon.detach()
 })
+
+/** The Claude app's tool that draws the next-step box as a turn ends. */
+const NEXT_STEP = 'mcp__ccd_turn__wrap_up'
+
+/** What the app answers a next-step call it draws. */
+const SHOWN = [{ type: 'text', text: 'Shown in the next-step box. Your closing message is your answer to the user.' }]
+
+const WORKTREES = {
+  recap: 'All the work is committed.',
+  ask: 'Remove the two leftover worktrees and their branches?',
+  actions: [{ label: 'Remove them' }, { label: 'Keep them' }],
+}
+
+/**
+ * The engine's side of turns that end on a next-step call, the app
+ * answering it with `says`; and what reaches the prompt and the toasts.
+ */
+function nextStepEngine(on: On, says: () => unknown = () => SHOWN) {
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'done' }))
+  on('tool.call', { tool: NEXT_STEP }, () => ({ result: says() }) as never)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => {
+    toasts.push(String(e.text))
+    return { value: undefined }
+  })
+  return { submitted, toasts }
+}
+
+/** A turn that ends on a next-step call with `input`. */
+async function endsOn($: Engine, id: string, input: object) {
+  await $.turn.start({ turnId: id } as never)
+  await $.tool.call({ tool: NEXT_STEP, ...input } as never)
+  await $.turn.complete({ turnId: id, reason: 'answer', answer: 'done', durationMs: 1, isAborted: false } as never)
+  await settle()
+}
+
+test('a question in the next-step box waits on you, and the check key presses its first button', async ($, on) => {
+  const daemon = fakeDaemon(on, [ATTACHED, STATUS], ['allow'])
+  const { submitted, toasts } = nextStepEngine(on)
+  await $.session.start(START)
+  await settle()
+
+  await endsOn($, 't1', WORKTREES)
+  expect(daemon.sent).toEqual(['working', 'awaiting'])
+  expect(toasts).toEqual(['🎛 ✓ Remove them · ✗ Keep them'])
+  expect(submitted).toEqual(['Remove them'])
+  daemon.detach()
+})
+
+test('the cross presses the second button; with one button alone it puts the question by', async ($, on) => {
+  const daemon = fakeDaemon(on, [ATTACHED, STATUS], ['deny', 'deny'])
+  const { submitted, toasts } = nextStepEngine(on)
+  await $.session.start(START)
+  await settle()
+
+  await endsOn($, 't1', WORKTREES)
+  expect(submitted).toEqual(['Keep them'])
+
+  await endsOn($, 't2', { recap: 'Built.', ask: 'Try it on the pad?', actions: [{ label: 'Tried it' }] })
+  expect(toasts.at(-1)).toBe('🎛 ✓ Tried it · ✗ not now')
+  expect(submitted).toEqual(['Keep them'])
+  expect(daemon.sent).toEqual(['working', 'awaiting', 'working', 'awaiting', 'idle'])
+  daemon.detach()
+})
+
+test("the app's own buttons are asked for in words", async ($, on) => {
+  const daemon = fakeDaemon(on, [ATTACHED, STATUS], ['allow'])
+  const { submitted } = nextStepEngine(on)
+  await $.session.start(START)
+  await settle()
+
+  await endsOn($, 't1', {
+    recap: 'Done.',
+    ask: 'Commit everything?',
+    actions: [{ action: 'commit', label: 'Commit' }, { label: 'Not yet' }],
+  })
+  expect(submitted).toEqual(['Commit it'])
+  daemon.detach()
+})
+
+test('a recap alone, or a question the app did not show, ends the turn as before', async ($, on) => {
+  const daemon = fakeDaemon(on, [ATTACHED, STATUS])
+  let says: unknown = SHOWN
+  nextStepEngine(on, () => says)
+  await $.session.start(START)
+  await settle()
+
+  await endsOn($, 't1', { recap: 'Nothing is pending.' })
+  says = 'Not shown: commit does not hold right now (app actions available: none).'
+  await endsOn($, 't2', { recap: 'Done.', ask: 'Commit everything?', actions: [{ action: 'commit' }] })
+  expect(daemon.sent).toEqual(['working', 'unread', 'working', 'unread'])
+  daemon.detach()
+})
+
+test('answering in the Claude app ends the wait on the pad', async ($, on) => {
+  const daemon = fakeDaemon(on, [ATTACHED, STATUS], ['wait'])
+  const { submitted } = nextStepEngine(on)
+  await $.session.start(START)
+  await settle()
+
+  await endsOn($, 't1', WORKTREES)
+  // The button in the app sends its answer, which starts a turn.
+  await $.turn.start({ turnId: 't2' } as never)
+  await settle()
+  daemon.press('allow')
+  await settle()
+  expect(daemon.sent).toEqual(['working', 'awaiting', 'working'])
+  expect(submitted).toEqual([])
+  daemon.detach()
+})
+
+test('the question still waits on the pad after a reload', async ($, on) => {
+  const daemon = fakeDaemon(on, [ATTACHED, STATUS], ['allow'])
+  const { submitted, toasts } = nextStepEngine(on)
+  const before = {
+    state: 'awaiting',
+    turnId: null,
+    effort: null,
+    choice: { ask: WORKTREES.ask, buttons: WORKTREES.actions },
+  }
+  on('state.get', (_, e) => ({ value: { value: e.key === 'reported' ? before : undefined, version: 1 } }) as never)
+
+  await $.session.start(START)
+  await settle()
+  expect(daemon.sent).toEqual(['awaiting'])
+  expect(toasts).toEqual([])
+  expect(submitted).toEqual(['Remove them'])
+  daemon.detach()
+})

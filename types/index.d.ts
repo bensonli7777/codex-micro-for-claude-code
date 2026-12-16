@@ -8,9 +8,21 @@ export type State = 'idle' | 'working' | 'background' | 'awaiting' | 'unread' | 
 export type Hint = string | null
 
 /**
+ * A button of the Claude app's next-step box: a reply, sent as your answer,
+ * or one of the app's own actions (`commit`, `create_pr`, ...).
+ */
+export type Button = { label: string; action?: string }
+
+/**
+ * The question the Claude app's next-step box asks as a turn ends, and its
+ * buttons, the one it recommends first: ✓ presses the first, ✗ the second.
+ */
+export type Choice = { ask: string; buttons: Button[] }
+
+/**
  * What a session last reported, kept across reloads of the plugin; and while
  * it works in the background, the ids of that work and whether an answer
- * waits behind it.
+ * waits behind it; and the next-step question it waits on, if any.
  */
 export type Reported = {
   state: State
@@ -18,6 +30,7 @@ export type Reported = {
   effort: string | null
   tasks?: string[]
   answered?: boolean
+  choice?: Choice | null
 }
 
 /**

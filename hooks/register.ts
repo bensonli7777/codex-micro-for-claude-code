@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Asking, Hint, Reported, State } from '../types'
+import type { Asking, Button, Choice, Hint, Reported, State } from '../types'
 
 type DeviceInfo = {
   connected: boolean
@@ -41,6 +41,21 @@ const APP_SESSIONS = 'ccd_session_mgmt'
  * notification usually starts, before the key shows the work is over.
  */
 const TURN_GRACE_MS = 3000
+/** The Claude app's tool that draws the next-step box as a turn ends. */
+const NEXT_STEP = 'mcp__ccd_turn__wrap_up'
+/**
+ * The next-step box's own action buttons, which the pad can't press, asked
+ * for in words instead. Archive is done as the archive key does it.
+ */
+const APP_ACTIONS: Record<string, string> = {
+  commit: 'Commit it',
+  create_pr: 'Open a pull request',
+  merge: 'Merge the pull request',
+  fix_ci: 'Fix the failing CI',
+  address_comments: 'Address the review comments',
+  resolve_conflicts: 'Resolve the merge conflicts',
+  verify: 'Verify it',
+}
 
 const session: {
   isActive: boolean
@@ -52,6 +67,8 @@ const session: {
   tasks: string[]
   /** An answer waits, unread, behind the background work. */
   answered: boolean
+  /** The question this turn's next-step box asks; once the turn is over, the one ✓ and ✗ answer. */
+  choice: Choice | undefined
   /** Where the daemon takes this session's state, once attached. */
   daemon: { session: string; endpoint: Endpoint } | undefined
   /** The pad problem last shown, so each is shown once. */
@@ -65,6 +82,7 @@ const session: {
   effort: undefined,
   tasks: [],
   answered: false,
+  choice: undefined,
   daemon: undefined,
   problem: undefined,
   sent: Promise.resolve(),
@@ -133,6 +151,7 @@ function remember($: EngineInterface) {
     effort: session.effort ?? null,
     tasks: session.tasks,
     answered: session.answered,
+    choice: session.choice ?? null,
   }
   update($, reported, () => value).catch(() => undefined)
 }
@@ -376,6 +395,107 @@ async function answerFromPad($: EngineInterface, questions: Question[]): Promise
   }
 }
 
+/** The text of a tool's result, however its blocks are nested. */
+function textOf(value: unknown): string {
+  if (typeof value === 'string') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map(textOf).join('')
+  }
+  if (value !== null && typeof value === 'object') {
+    const { text, content } = value as { text?: unknown; content?: unknown }
+    return typeof text === 'string' ? text : textOf(content)
+  }
+  return ''
+}
+
+/**
+ * The question a next-step call puts to you, with its buttons, or null when
+ * it asks none (a recap alone draws no buttons).
+ */
+function choiceOf(input: unknown): Choice | null {
+  const { ask, actions } = (input ?? {}) as Record<string, unknown>
+  let listed = actions
+  if (typeof listed === 'string') {
+    try {
+      listed = JSON.parse(listed)
+    } catch {
+      return null
+    }
+  }
+  if (typeof ask !== 'string' || ask.trim() === '' || !Array.isArray(listed)) {
+    return null
+  }
+  const buttons = listed.flatMap((a): Button[] => {
+    const { label, action } = (a ?? {}) as Record<string, unknown>
+    const named = typeof label === 'string' && label.trim() !== '' ? label : undefined
+    if (typeof action === 'string' && action !== '') {
+      return [{ label: named ?? action, action }]
+    }
+    return named === undefined ? [] : [{ label: named }]
+  })
+  return buttons.length === 0 ? null : { ask, buttons }
+}
+
+/** Which keys press which button, in words. */
+function choiceHelp(choice: Choice) {
+  const [first, second] = choice.buttons
+  return `✓ ${first?.label ?? ''} · ✗ ${second?.label ?? 'not now'}`
+}
+
+/**
+ * Presses a button of the next-step box from the pad: a reply goes as your
+ * answer, the way the button sends it; one of the app's actions is asked
+ * for in words. False for an action the pad can't stand in for.
+ */
+async function pressButton($: EngineInterface, button: Button): Promise<boolean> {
+  if (button.action === 'archive') {
+    await act($, { action: 'archive' })
+    return true
+  }
+  const text = button.action === undefined ? button.label : APP_ACTIONS[button.action]
+  if (text === undefined) {
+    return false
+  }
+  void $.prompt.submit({ text, asUser: true }).catch(() => undefined)
+  return true
+}
+
+/**
+ * Waits for ✓ or ✗ on the next-step box's question while the key shows it
+ * waits on you: ✓ presses its first button, ✗ its second, or with one alone
+ * puts the question by. The box answers in the app meanwhile, which starts a
+ * turn and so ends the wait.
+ */
+async function decide($: EngineInterface, choice: Choice, isNew = true) {
+  if (isNew) {
+    $.ui.toast(`🎛 ${choiceHelp(choice)}`)
+  }
+  for (;;) {
+    const answer = await askPad($).catch(() => null)
+    if (answer === null || session.choice !== choice) {
+      return
+    }
+    const button = choice.buttons[answer === 'allow' ? 0 : 1]
+    if (button === undefined) {
+      // Put by, as read.
+      session.choice = undefined
+      session.answered = false
+      report($, session.tasks.length > 0 ? 'background' : 'idle')
+      return
+    }
+    session.choice = undefined
+    remember($)
+    if (await pressButton($, button)) {
+      return
+    }
+    session.choice = choice
+    remember($)
+    $.ui.toast(`Codex Micro: press "${button.label}" in the Claude app`)
+  }
+}
+
 /** On (re)connecting: send the state again, or after a reload, the one before it. */
 async function resync($: EngineInterface) {
   if (session.hasReported) {
@@ -388,9 +508,14 @@ async function resync($: EngineInterface) {
     session.effort = before.effort ?? undefined
     session.tasks = before.tasks ?? []
     session.answered = before.answered ?? false
+    session.choice = before.state === 'awaiting' ? (before.choice ?? undefined) : undefined
     // Its background work ended as the plugin reloaded: how the turn before it ended.
     const isOver = before.state === 'background' && session.tasks.length === 0
     report($, isOver ? (session.answered ? 'unread' : 'idle') : before.state, true)
+    if (session.choice !== undefined) {
+      // Still on the next-step box's question: ✓ and ✗ answer it again.
+      void decide($, session.choice, false).catch(() => undefined)
+    }
   }
 }
 
@@ -601,6 +726,7 @@ export const register: Register = on => {
       // Its Stop lists the background work again, whichever turn started it.
       session.tasks = []
       session.answered = false
+      session.choice = undefined
       report($, 'working')
     }
     return next(e)
@@ -644,10 +770,29 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
+  // The question the Claude app's next-step box will ask as the turn ends,
+  // when the app shows it (it drops one whose button it can't draw).
+  on('tool.call', { tool: NEXT_STEP }, async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) {
+      const isShown = result.deny === undefined && result.isError !== true && !/^\s*Not shown\b/.test(textOf(result.result))
+      session.choice = isShown ? (choiceOf(e) ?? undefined) : undefined
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
   on('turn.complete', ($, e, next) => {
     if (e.agentId === undefined) {
       session.turnId = undefined
-      if (e.reason === 'answer' && session.tasks.length > 0) {
+      const choice = e.reason === 'answer' ? session.choice : undefined
+      session.choice = choice
+      if (choice !== undefined) {
+        // The turn ends on a question in the next-step box: it waits on you,
+        // and ✓ or ✗ answers it.
+        session.answered = session.tasks.length > 0
+        report($, 'awaiting')
+        void decide($, choice).catch(() => undefined)
+      } else if (e.reason === 'answer' && session.tasks.length > 0) {
         // Still busy, in the background: its answer waits behind it.
         session.answered = true
         report($, 'background')
