@@ -308,6 +308,26 @@ func TestFailuresKeepTheLastNewsAWhile(t *testing.T) {
 	}
 }
 
+func TestAnExpiredLoginKeepsTheLastNewsUntilRenewed(t *testing.T) {
+	h, servers := remoteHarness(t, "[remote]\nsessions = true\n")
+	servers.set(live("cse_x", "running", false))
+	h.poll()
+
+	servers.mu.Lock()
+	servers.err = claude.ErrExpired
+	servers.mu.Unlock()
+	h.daemon.mu.Lock()
+	h.daemon.remoteSeen = time.Now().Add(-10 * time.Minute)
+	h.daemon.mu.Unlock()
+	failures := 0
+	if wait := h.daemon.pollRemote(context.Background(), &failures); wait != remoteRenew {
+		t.Errorf("wait %v, want %v", wait, remoteRenew)
+	}
+	if h.keys()[0] != looks[Working] {
+		t.Errorf("an expired login cleared the key: %v", h.keys())
+	}
+}
+
 func TestWithNoPadNothingIsAskedYet(t *testing.T) {
 	h, servers := remoteHarness(t, "[remote]\nsessions = true\n")
 	h.daemon.mu.Lock()

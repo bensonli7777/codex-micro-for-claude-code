@@ -65,6 +65,7 @@ const (
 	remoteOff   = 30 * time.Second // switched off: when to look at config.toml again
 	remotePad   = 2 * time.Second  // no pad: when to look for it again
 	remoteStale = 30 * time.Second // how long keys keep their last news through failures
+	remoteRenew = 5 * time.Second  // between looks at an expired login, for its renewal
 	remoteWait  = 15 * time.Second // the longest one ask may take
 )
 
@@ -129,6 +130,12 @@ func (d *Daemon) pollRemote(ctx context.Context, failures *int) time.Duration {
 	if err != nil {
 		if *failures++; *failures <= 3 || *failures%20 == 0 {
 			d.log.Printf("remote sessions failed (%d): %v", *failures, err)
+		}
+		if errors.Is(err, claude.ErrExpired) {
+			// Claude Code renews the login the next time it reaches Claude's
+			// servers: keys keep their last news until then, and the login
+			// is looked at again often.
+			return remoteRenew
 		}
 		d.mu.Lock()
 		stale := time.Since(d.remoteSeen) > remoteStale
