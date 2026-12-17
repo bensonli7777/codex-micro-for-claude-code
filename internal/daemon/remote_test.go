@@ -303,12 +303,22 @@ func TestFailuresKeepTheLastNewsAWhile(t *testing.T) {
 	h.daemon.remoteSeen = time.Now().Add(-remoteStale - time.Second)
 	h.daemon.mu.Unlock()
 	h.daemon.pollRemote(context.Background(), &failures)
-	if h.keys()[0] != (look{0, effectOff}) {
-		t.Errorf("stale news still shown: %v", h.keys())
+	lost := look{looks[Working].color, effectBreath}
+	if h.keys()[0] != lost {
+		t.Errorf("stale news not breathing: %v", h.keys())
+	}
+
+	// Answered again: steady once more, on the same key.
+	servers.mu.Lock()
+	servers.err = nil
+	servers.mu.Unlock()
+	h.daemon.pollRemote(context.Background(), &failures)
+	if h.keys()[0] != looks[Working] {
+		t.Errorf("answered again, still breathing: %v", h.keys())
 	}
 }
 
-func TestAnExpiredLoginKeepsTheLastNewsUntilRenewed(t *testing.T) {
+func TestAnExpiredLoginBreathesTheLastNewsUntilRenewed(t *testing.T) {
 	h, servers := remoteHarness(t, "[remote]\nsessions = true\n")
 	servers.set(live("cse_x", "running", false))
 	h.poll()
@@ -323,8 +333,8 @@ func TestAnExpiredLoginKeepsTheLastNewsUntilRenewed(t *testing.T) {
 	if wait := h.daemon.pollRemote(context.Background(), &failures); wait != remoteRenew {
 		t.Errorf("wait %v, want %v", wait, remoteRenew)
 	}
-	if h.keys()[0] != looks[Working] {
-		t.Errorf("an expired login cleared the key: %v", h.keys())
+	if h.keys()[0] != (look{looks[Working].color, effectBreath}) {
+		t.Errorf("an expired login, old news: %v", h.keys())
 	}
 }
 

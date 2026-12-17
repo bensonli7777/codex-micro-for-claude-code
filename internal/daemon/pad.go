@@ -246,7 +246,12 @@ func (d *Daemon) wanted() map[int]look {
 	}
 	for _, r := range d.remotes {
 		if r.slot >= 0 {
-			want[r.slot] = looks[r.state]
+			l := looks[r.state]
+			if d.remoteLost {
+				// Lost touch with it: its last color, breathing.
+				l.effect = effectBreath
+			}
+			want[r.slot] = l
 		}
 	}
 	for _, s := range d.sessions {

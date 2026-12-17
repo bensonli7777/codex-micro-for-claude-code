@@ -166,6 +166,7 @@ type Daemon struct {
 	appKnown    bool                      // whether the Claude app has said which it shows
 	remotes     map[string]*remoteSession // sessions on other computers, by Claude's id
 	remoteSeen  time.Time                 // when Claude's servers last answered
+	remoteLost  bool                      // they have not answered for a while: the keys of sessions elsewhere breathe
 	config      config.Config
 	configStamp int64
 	controls    // the pad's controls, mid-gesture

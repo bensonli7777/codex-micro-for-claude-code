@@ -64,7 +64,7 @@ const (
 	remoteQuiet = 10 * time.Second // and while none is
 	remoteOff   = 30 * time.Second // switched off: when to look at config.toml again
 	remotePad   = 2 * time.Second  // no pad: when to look for it again
-	remoteStale = 30 * time.Second // how long keys keep their last news through failures
+	remoteStale = 30 * time.Second // how long keys show their last news steady through failures
 	remoteRenew = 5 * time.Second  // between looks at an expired login, for its renewal
 	remoteWait  = 15 * time.Second // the longest one ask may take
 )
@@ -131,17 +131,22 @@ func (d *Daemon) pollRemote(ctx context.Context, failures *int) time.Duration {
 		if *failures++; *failures <= 3 || *failures%20 == 0 {
 			d.log.Printf("remote sessions failed (%d): %v", *failures, err)
 		}
+		// The keys keep their last news, and once it is old, breathe in its
+		// colors, so you know they no longer follow their sessions, until
+		// the servers answer again.
+		d.mu.Lock()
+		if !d.remoteLost && time.Since(d.remoteSeen) > remoteStale {
+			d.remoteLost = true
+			if len(d.remotes) > 0 {
+				d.log.Println("remote sessions: lost; their keys breathe until the servers answer")
+			}
+			d.relight()
+		}
+		d.mu.Unlock()
 		if errors.Is(err, claude.ErrExpired) {
 			// Claude Code renews the login the next time it reaches Claude's
-			// servers: keys keep their last news until then, and the login
-			// is looked at again often.
+			// servers: it is looked at again often until then.
 			return remoteRenew
-		}
-		d.mu.Lock()
-		stale := time.Since(d.remoteSeen) > remoteStale
-		d.mu.Unlock()
-		if stale {
-			d.showRemotes(nil)
 		}
 		return min(remoteBusy*time.Duration(*failures), time.Minute)
 	}
@@ -158,6 +163,10 @@ func (d *Daemon) pollRemote(ctx context.Context, failures *int) time.Duration {
 	}
 	d.mu.Lock()
 	d.remoteSeen = time.Now()
+	if d.remoteLost {
+		d.remoteLost = false
+		d.relight()
+	}
 	d.mu.Unlock()
 	showing := d.showRemotes(elsewhere)
 	d.askRemote(ctx)
