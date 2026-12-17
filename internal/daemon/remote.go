@@ -27,6 +27,8 @@ type remoteAPI interface {
 	Dismiss(ctx context.Context, id string, ask *claude.Ask, message string) error
 	Archive(ctx context.Context, id string) error
 	Mine(claude.Session) bool
+	// Renew has Claude Code renew the expired login, and reports how.
+	Renew(ctx context.Context) (string, error)
 }
 
 // remoteSession is a session elsewhere that the daemon shows.
@@ -67,6 +69,8 @@ const (
 	remoteStale = 30 * time.Second // how long keys show their last news steady through failures
 	remoteRenew = 5 * time.Second  // between looks at an expired login, for its renewal
 	remoteWait  = 15 * time.Second // the longest one ask may take
+	renewWait   = 3 * time.Minute  // the longest Claude Code may take to renew the login
+	renewAgain  = 30 * time.Minute // after a renewal that failed, when to ask Claude Code again
 )
 
 // remoteLoop asks Claude's servers how the sessions elsewhere stand, for as
@@ -86,6 +90,7 @@ func (d *Daemon) remoteLoop(ctx context.Context) {
 // pollRemote asks once and shows the answer. It returns how long to wait
 // before asking again.
 func (d *Daemon) pollRemote(ctx context.Context, failures *int) time.Duration {
+	loop := ctx
 	d.mu.Lock()
 	d.reload()
 	on, hasPad := d.config.Remote, d.device != nil
@@ -145,7 +150,9 @@ func (d *Daemon) pollRemote(ctx context.Context, failures *int) time.Duration {
 		d.mu.Unlock()
 		if errors.Is(err, claude.ErrExpired) {
 			// Claude Code renews the login the next time it reaches Claude's
-			// servers: it is looked at again often until then.
+			// servers: it is looked at again often until then, and once the
+			// keys breathe, Claude Code is asked to.
+			d.renew(loop)
 			return remoteRenew
 		}
 		return min(remoteBusy*time.Duration(*failures), time.Minute)
@@ -174,6 +181,40 @@ func (d *Daemon) pollRemote(ctx context.Context, failures *int) time.Duration {
 		return remoteBusy
 	}
 	return remoteQuiet
+}
+
+// renew asks Claude Code to renew the expired login, once the keys of
+// sessions elsewhere breathe for it, while no renewal is under way, and
+// after one that failed, only once renewAgain has passed. The next look
+// finds it renewed.
+func (d *Daemon) renew(ctx context.Context) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.remoteLost || d.renewing || d.remoteAPI == nil ||
+		(!d.renewTried.IsZero() && time.Since(d.renewTried) < renewAgain) {
+		return
+	}
+	d.renewing, d.renewTried = true, time.Now()
+	api := d.remoteAPI
+	d.log.Println("remote sessions: asking Claude Code to renew the expired login")
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, renewWait)
+		defer cancel()
+		how, err := api.Renew(ctx)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.renewing = false
+		switch {
+		case err != nil:
+			d.log.Printf("remote sessions: renewal failed, tried again in %v: %v", renewAgain, err)
+		case how == "":
+			d.log.Println("remote sessions: the login was renewed meanwhile")
+			d.renewTried = time.Time{}
+		default:
+			d.log.Println("remote sessions: login renewed by", how)
+			d.renewTried = time.Time{}
+		}
+	}()
 }
 
 // remoteState is how a key shows a session elsewhere. Background work keeps

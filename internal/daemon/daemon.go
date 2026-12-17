@@ -167,6 +167,8 @@ type Daemon struct {
 	remotes     map[string]*remoteSession // sessions on other computers, by Claude's id
 	remoteSeen  time.Time                 // when Claude's servers last answered
 	remoteLost  bool                      // they have not answered for a while: the keys of sessions elsewhere breathe
+	renewing    bool                      // Claude Code is asked to renew the expired login
+	renewTried  time.Time                 // when it was last asked to
 	config      config.Config
 	configStamp int64
 	controls    // the pad's controls, mid-gesture

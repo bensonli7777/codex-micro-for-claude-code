@@ -28,6 +28,10 @@ type fakeServers struct {
 	sendErr  error         // the servers' answer to them
 	hold     chan struct{} // when set, a send waits for it to close
 	archived []string      // the sessions archived
+
+	renewals int           // how often the login was to be renewed
+	renewErr error         // and how that went
+	renewing chan struct{} // when set, a renewal waits for it to close
 }
 
 // sent is an answer or a dismissal sent to a session.
@@ -96,6 +100,28 @@ func (f *fakeServers) archives() []string {
 }
 
 func (f *fakeServers) Mine(s claude.Session) bool { return slices.Contains(s.Tags, "mine") }
+
+func (f *fakeServers) Renew(context.Context) (string, error) {
+	f.mu.Lock()
+	f.renewals++
+	hold := f.renewing
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.renewErr != nil {
+		return "", f.renewErr
+	}
+	return "claude auth status", nil
+}
+
+func (f *fakeServers) renewed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.renewals
+}
 
 // ask has a session wait on you for questions, asked at news; with none,
 // on a prompt of another kind.
@@ -335,6 +361,108 @@ func TestAnExpiredLoginBreathesTheLastNewsUntilRenewed(t *testing.T) {
 	}
 	if h.keys()[0] != (look{looks[Working].color, effectBreath}) {
 		t.Errorf("an expired login, old news: %v", h.keys())
+	}
+}
+
+// renewDone waits for the renewal under way to end.
+func (h *harness) renewDone(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		h.daemon.mu.Lock()
+		renewing := h.daemon.renewing
+		h.daemon.mu.Unlock()
+		if !renewing {
+			return
+		}
+	}
+	t.Fatal("the renewal never ended")
+}
+
+func TestAnExpiredLoginIsRenewedOnceTheKeysBreathe(t *testing.T) {
+	h, servers := remoteHarness(t, "[remote]\nsessions = true\n")
+	servers.set(live("cse_x", "running", false))
+	h.poll()
+
+	servers.mu.Lock()
+	servers.err = claude.ErrExpired
+	servers.renewing = make(chan struct{})
+	servers.mu.Unlock()
+	failures := 0
+	h.daemon.pollRemote(context.Background(), &failures)
+	if n := servers.renewed(); n != 0 {
+		t.Fatalf("renewed %d times before the keys breathe", n)
+	}
+
+	h.daemon.mu.Lock()
+	h.daemon.remoteSeen = time.Now().Add(-remoteStale - time.Second)
+	h.daemon.mu.Unlock()
+	h.daemon.pollRemote(context.Background(), &failures)
+	h.daemon.pollRemote(context.Background(), &failures) // while it renews
+	for deadline := time.Now().Add(2 * time.Second); servers.renewed() == 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := servers.renewed(); n != 1 {
+		t.Fatalf("renewed %d times, want 1", n)
+	}
+	close(servers.renewing)
+	h.renewDone(t)
+
+	// Renewed: the servers answer, and the keys are steady again.
+	servers.mu.Lock()
+	servers.err = nil
+	servers.mu.Unlock()
+	h.daemon.pollRemote(context.Background(), &failures)
+	if h.keys()[0] != looks[Working] {
+		t.Errorf("renewed, still breathing: %v", h.keys())
+	}
+}
+
+func TestAFailedRenewalIsTriedAgainOnlyLater(t *testing.T) {
+	h, servers := remoteHarness(t, "[remote]\nsessions = true\n")
+	servers.set(live("cse_x", "running", false))
+	h.poll()
+
+	servers.mu.Lock()
+	servers.err = claude.ErrExpired
+	servers.renewErr = errors.New("still expired")
+	servers.mu.Unlock()
+	h.daemon.mu.Lock()
+	h.daemon.remoteSeen = time.Now().Add(-remoteStale - time.Second)
+	h.daemon.mu.Unlock()
+	failures := 0
+	h.daemon.pollRemote(context.Background(), &failures)
+	h.renewDone(t)
+	h.daemon.pollRemote(context.Background(), &failures)
+	h.renewDone(t)
+	if n := servers.renewed(); n != 1 {
+		t.Fatalf("renewed %d times right after a failure, want 1", n)
+	}
+
+	h.daemon.mu.Lock()
+	h.daemon.renewTried = time.Now().Add(-renewAgain - time.Second)
+	h.daemon.mu.Unlock()
+	h.daemon.pollRemote(context.Background(), &failures)
+	h.renewDone(t)
+	if n := servers.renewed(); n != 2 {
+		t.Errorf("renewed %d times once renewAgain passed, want 2", n)
+	}
+}
+
+func TestOtherFailuresAskNoRenewal(t *testing.T) {
+	h, servers := remoteHarness(t, "[remote]\nsessions = true\n")
+	servers.set(live("cse_x", "running", false))
+	h.poll()
+
+	servers.mu.Lock()
+	servers.err = errors.New("offline")
+	servers.mu.Unlock()
+	h.daemon.mu.Lock()
+	h.daemon.remoteSeen = time.Now().Add(-10 * time.Minute)
+	h.daemon.mu.Unlock()
+	h.poll()
+	h.renewDone(t)
+	if n := servers.renewed(); n != 0 {
+		t.Errorf("renewed %d times while offline", n)
 	}
 }
 

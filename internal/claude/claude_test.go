@@ -367,3 +367,80 @@ func TestArchivePostsToTheSessionAndTakesOneArchivedAlready(t *testing.T) {
 		t.Errorf("posted for %v", paths)
 	}
 }
+
+func TestRenewTriesAuthStatusFirstThenOnePrompt(t *testing.T) {
+	server, _ := fake(t, "tok")
+	stored := login("old", time.Now().Add(-time.Minute))
+	c := newClient(t, server, &stored)
+	c.ClaudePath = "/x/claude"
+	var ran [][]string
+	var stdin []string
+	renewOn := 1 // the run that renews the login, counting from 0
+	c.RunClaude = func(_ context.Context, path string, args []string, in string) error {
+		if path != "/x/claude" {
+			t.Errorf("ran %q", path)
+		}
+		ran, stdin = append(ran, args), append(stdin, in)
+		if len(ran)-1 == renewOn {
+			stored = login("tok", time.Now().Add(8*time.Hour))
+		}
+		return nil
+	}
+
+	how, err := c.Renew(context.Background())
+	if err != nil || how != "claude -p" {
+		t.Fatalf("Renew = %q, %v", how, err)
+	}
+	if len(ran) != 2 || !slices.Equal(ran[0], []string{"auth", "status", "--json"}) || ran[1][0] != "-p" || stdin[1] != "ok" {
+		t.Fatalf("ran %q with %q", ran, stdin)
+	}
+	for _, want := range []string{"--no-session-persistence", "--strict-mcp-config", `{"disableAllHooks":true}`} {
+		if !slices.Contains(ran[1], want) {
+			t.Errorf("the prompt lacks %s: %q", want, ran[1])
+		}
+	}
+	if _, err := c.List(context.Background(), 20); err != nil {
+		t.Errorf("after renewal: %v", err)
+	}
+
+	// auth status renews it: no prompt is sent.
+	stored, ran, renewOn = login("old", time.Now().Add(-time.Minute)), nil, 0
+	if how, err := c.Renew(context.Background()); err != nil || how != "claude auth status" || len(ran) != 1 {
+		t.Errorf("Renew = %q, %v after %q", how, err, ran)
+	}
+
+	// Not expired: nothing runs.
+	ran = nil
+	if how, err := c.Renew(context.Background()); err != nil || how != "" || len(ran) != 0 {
+		t.Errorf("Renew = %q, %v after %q", how, err, ran)
+	}
+}
+
+func TestRenewSaysWhyTheLoginIsStillExpired(t *testing.T) {
+	server, _ := fake(t, "tok")
+	stored := login("old", time.Now().Add(-time.Minute))
+	c := newClient(t, server, &stored)
+	c.ClaudePath = "/x/claude"
+	c.RunClaude = func(_ context.Context, _ string, args []string, _ string) error {
+		if args[0] == "-p" {
+			return errors.New("exit status 1: Not logged in")
+		}
+		return nil
+	}
+	_, err := c.Renew(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "claude -p: exit status 1: Not logged in") {
+		t.Errorf("Renew = %v", err)
+	}
+}
+
+func TestPlainEnvDropsClaudeCodesOwnSettings(t *testing.T) {
+	env := plainEnv([]string{
+		"HOME=/h", "PATH=/bin", "LC_ALL=C", "HTTPS_PROXY=http://p",
+		"CLAUDE_CODE_SIMPLE=1", "ANTHROPIC_BASE_URL=http://x", "ANTHROPIC_API_KEY=k",
+		"CLAUDE_CODE_OAUTH_TOKEN=t", "CLAUDE_CONFIG_DIR=/session", "CODEX_MICRO_APP=1",
+	}, "/claude")
+	want := []string{"HOME=/h", "PATH=/bin", "LC_ALL=C", "HTTPS_PROXY=http://p", "CLAUDE_CONFIG_DIR=/claude"}
+	if !slices.Equal(env, want) {
+		t.Errorf("plainEnv = %q", env)
+	}
+}

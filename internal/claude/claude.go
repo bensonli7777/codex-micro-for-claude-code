@@ -1,8 +1,8 @@
 // Package claude asks Claude's servers about the Claude Code sessions of the
 // Claude login on this computer, the one Claude Code keeps in the macOS
 // Keychain or in its credentials file, and answers their questions. Claude
-// Code renews that login; this package only reads it, and sends it nowhere
-// but to Claude's servers.
+// Code renews that login, when this package asks it to as well; this package
+// only reads it, and sends it nowhere but to Claude's servers.
 //
 // The servers' session list is what claude.ai and the Claude app show. It is
 // not a published API, so it may change under this package.
@@ -70,7 +70,7 @@ var (
 	ErrNoLogin = errors.New("no Claude login found on this computer")
 	// ErrExpired is returned once the login has expired and Claude Code has
 	// not renewed it.
-	ErrExpired = errors.New("the Claude login on this computer has expired; it renews the next time Claude Code runs")
+	ErrExpired = errors.New("the Claude login on this computer has expired; Claude Code renews it")
 	// ErrNotFound is returned for a session the servers do not know.
 	ErrNotFound = errors.New("no such session")
 	// errConflict is the servers' 409: what was asked is done already.
@@ -86,6 +86,11 @@ type Client struct {
 	ConfigDir string                 // where Claude Code keeps .claude.json, if not in home
 	Home      string
 	AppDir    string // the Claude app's own folder, with remote-control-state.json
+
+	ClaudePath string // Claude Code's command, if not found where it usually is
+	// RunClaude, if set, runs Claude Code for a renewal in place of the
+	// command itself.
+	RunClaude func(ctx context.Context, path string, args []string, stdin string) error
 
 	mu      sync.Mutex
 	token   string
@@ -435,6 +440,135 @@ func (c *Client) readAccount() {
 			}
 		}
 	}
+}
+
+// A renewal is a way to have Claude Code renew an expired login, the
+// cheapest first.
+type renewal struct {
+	name  string
+	args  []string
+	stdin string
+	wait  time.Duration
+}
+
+var renewals = []renewal{
+	// Sends nothing to a model. Whether it renews the login is not known.
+	{name: "claude auth status", args: []string{"auth", "status", "--json"}, wait: 30 * time.Second},
+	// Claude Code renews the login before each request it sends: this sends
+	// one word to its smallest model, with no hooks, MCP servers, tools or
+	// skills, and keeps nothing of it.
+	{name: "claude -p", args: []string{"-p", "--model", "haiku", "--no-session-persistence",
+		"--strict-mcp-config", "--disable-slash-commands", "--settings", `{"disableAllHooks":true}`,
+		"--tools", ""}, stdin: "ok", wait: 90 * time.Second},
+}
+
+// Renew has Claude Code renew the login once it has expired, as this package
+// leaves to it: first by the renewal that sends nothing to a model, and if
+// that leaves it expired, by one short prompt. It reports which renewed it,
+// or nothing if it needed no renewal.
+func (c *Client) Renew(ctx context.Context) (string, error) {
+	if _, _, err := c.login(true); !errors.Is(err, ErrExpired) {
+		return "", err
+	}
+	path, err := c.claudePath()
+	if err != nil {
+		return "", err
+	}
+	var failed []string
+	for _, r := range renewals {
+		if err := c.run(ctx, path, r); err != nil {
+			failed = append(failed, r.name+": "+err.Error())
+		}
+		if _, _, err := c.login(true); !errors.Is(err, ErrExpired) {
+			return r.name, err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if len(failed) > 0 {
+		return "", fmt.Errorf("the login is still expired (%s)", strings.Join(failed, "; "))
+	}
+	return "", errors.New("the login is still expired")
+}
+
+// run runs Claude Code for a renewal, in a plain environment: the daemon's
+// own comes from a Claude Code session, whose settings would have it use
+// that session's login, or none it can renew.
+func (c *Client) run(ctx context.Context, path string, r renewal) error {
+	if c.RunClaude != nil {
+		return c.RunClaude(ctx, path, r.args, r.stdin)
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.wait)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, r.args...)
+	cmd.Env = plainEnv(os.Environ(), c.ConfigDir)
+	cmd.Dir = os.TempDir() // no project's settings or CLAUDE.md
+	cmd.Stdin = strings.NewReader(r.stdin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr // the answer, on stdout, is not kept
+	if err := cmd.Run(); err != nil {
+		if line, _, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n"); line != "" {
+			return fmt.Errorf("%w: %.200s", err, line)
+		}
+		return err
+	}
+	return nil
+}
+
+// plainEnv keeps of env what any program needs and the proxy settings,
+// dropping Claude Code's own settings and any key or token in them, and
+// names Claude Code's folder if it is not the usual one.
+func plainEnv(env []string, configDir string) []string {
+	keep := map[string]bool{
+		"HOME": true, "USER": true, "LOGNAME": true, "PATH": true, "SHELL": true, "TMPDIR": true,
+		"LANG": true, "__CF_USER_TEXT_ENCODING": true,
+		"HTTPS_PROXY": true, "HTTP_PROXY": true, "NO_PROXY": true, "ALL_PROXY": true,
+		"https_proxy": true, "http_proxy": true, "no_proxy": true, "all_proxy": true,
+		"NODE_EXTRA_CA_CERTS": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		// Windows
+		"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true, "PROGRAMDATA": true,
+		"SYSTEMROOT": true, "SystemRoot": true, "WINDIR": true, "windir": true, "COMSPEC": true,
+		"ComSpec": true, "PATHEXT": true, "TEMP": true, "TMP": true, "Path": true,
+	}
+	var plain []string
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if keep[name] || strings.HasPrefix(name, "LC_") {
+			plain = append(plain, kv)
+		}
+	}
+	if configDir != "" {
+		plain = append(plain, "CLAUDE_CONFIG_DIR="+configDir)
+	}
+	return plain
+}
+
+// claudePath finds Claude Code's command: on the PATH, else where its
+// installers put it.
+func (c *Client) claudePath() (string, error) {
+	if c.ClaudePath != "" {
+		return c.ClaudePath, nil
+	}
+	if path, err := exec.LookPath("claude"); err == nil {
+		return path, nil
+	}
+	name := "claude"
+	if runtime.GOOS == "windows" {
+		name = "claude.exe"
+	}
+	for _, dir := range []string{
+		filepath.Join(c.Home, ".local", "bin"),
+		filepath.Join(c.Home, ".claude", "local"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	} {
+		path := filepath.Join(dir, name)
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return path, nil
+		}
+	}
+	return "", errors.New("Claude Code's claude command was not found")
 }
 
 // readLogin reads the login Claude Code stores: in the macOS Keychain, else
