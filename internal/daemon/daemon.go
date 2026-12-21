@@ -100,8 +100,12 @@ type Session struct {
 	started time.Time // when you last started a turn in it
 	seen    bool      // in the background: looked at, so the answer behind it is read
 
-	// The session's question dialog, while the agent keys answer it.
+	// The session's question dialog, while the agent keys answer it, and
+	// what the row last did to it that its plugin has yet to show: the
+	// option picked, or the check key on a multi-select with ticks.
 	question *Question
+	picked   *int
+	checked  bool
 
 	// The Claude app's id for the session (local_…) once found, and the
 	// Claude Code id it was found by.
@@ -164,6 +168,7 @@ type Daemon struct {
 	asking      *Session                  // the session that asked a question last
 	appFront    string                    // the session the Claude app shows: its id there, "" for none
 	appKnown    bool                      // whether the Claude app has said which it shows
+	appDone     chan struct{}             // closed once the last thing asked of the Claude app's dialog is done
 	remotes     map[string]*remoteSession // sessions on other computers, by Claude's id
 	remoteSeen  time.Time                 // when Claude's servers last answered
 	remoteLost  bool                      // they have not answered for a while: the keys of sessions elsewhere breathe
@@ -418,6 +423,7 @@ func (d *Daemon) handleQuestion(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	s := d.sessions[r.PathValue("id")]
 	if s != nil {
+		d.follow(s, &q)
 		d.setQuestion(s, &q)
 	}
 	d.mu.Unlock()
@@ -434,7 +440,7 @@ func (d *Daemon) setQuestion(s *Session, q *Question) {
 	if q != nil && q.Count > 0 {
 		s.question, d.asking = q, s
 	} else {
-		s.question = nil
+		s.question, s.picked, s.checked = nil, nil, false
 		if d.asking == s {
 			d.asking = nil
 		}

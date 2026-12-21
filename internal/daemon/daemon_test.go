@@ -44,6 +44,10 @@ func (f *fakeDesktop) Focus(w string) bool               { return f.record("focu
 func (f *fakeDesktop) Show(id string) bool               { return f.record("show " + id) }
 func (f *fakeDesktop) Approve(w string) bool             { return f.record("approve " + w) }
 func (f *fakeDesktop) Press(w string, c keys.Chord) bool { return f.record("press " + c.Key + " " + w) }
+func (f *fakeDesktop) AppPick(option, count int) bool {
+	return f.record("app pick " + string(rune('A'+option)) + " of " + strconv.Itoa(count))
+}
+func (f *fakeDesktop) AppNext(count int) bool { return f.record("app next of " + strconv.Itoa(count)) }
 func (f *fakeDesktop) Hold(c keys.Chord, down bool) error {
 	f.record("hold " + c.Key + " " + map[bool]string{true: "down", false: "up"}[down])
 	return nil

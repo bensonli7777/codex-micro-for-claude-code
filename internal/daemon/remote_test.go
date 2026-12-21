@@ -549,11 +549,12 @@ func TestAQuestionElsewhereShowsOnTheRowWhileTheAppShowsIt(t *testing.T) {
 		t.Errorf("asked after its question %d times, want once", asks)
 	}
 
-	// A key of the row takes the question: it opens no session. The top two
-	// still do.
+	// A key of the row takes the question: it opens no session, and its
+	// tick is pressed in the app's dialog. The top two still open theirs.
 	h.daemon.onKey("AG02", 1)
+	h.desktop.await(t, "app pick A of 3")
 	h.daemon.onKey("AG00", 1)
-	h.desktop.await(t, "show cse_x")
+	h.desktop.await(t, "app pick A of 3", "show cse_x")
 	if k := h.keys()[2]; k != questionTicked {
 		t.Errorf("A shows %v, want ticked", k)
 	}
@@ -701,6 +702,23 @@ func TestTheRowStepsThroughSeveralQuestionsElsewhere(t *testing.T) {
 	}
 }
 
+// The app's viewer shows the question's dialog too, and follows the row the
+// same way: see TestTheAppsDialogFollowsTheRowThroughSeveralQuestions.
+func TestTheAppsDialogFollowsTheRowThroughQuestionsElsewhere(t *testing.T) {
+	h, servers := remoteAsks(t, choice("Which?", 2, false), choice("These?", 3, true), choice("And?", 3, false))
+	h.daemon.onKey("AG03", 1) // B, and on to the multi-select
+	h.daemon.onKey("AG02", 1) // tick A
+	h.daemon.onKey("AG04", 1) // tick C
+	h.daemon.answer(true)     // on to the last
+	h.desktop.await(t, "app pick B of 2", "app pick A of 3", "app pick C of 3", "app next of 3")
+	h.daemon.onKey("AG02", 1) // the last answer: sent, not typed
+	got := h.sentOnce(servers)
+	if !maps.Equal(got.answers, map[string]string{"Which?": "B", "These?": "A, C", "And?": "A"}) {
+		t.Errorf("sent %+v", got.answers)
+	}
+	h.desktop.await(t, "app pick B of 2", "app pick A of 3", "app pick C of 3", "app next of 3")
+}
+
 func TestOnAMultiSelectElsewhereKeysTickAndTheCheckKeyAnswers(t *testing.T) {
 	h, servers := remoteAsks(t, choice("Which?", 3, true))
 	h.daemon.answer(true) // nothing ticked yet: waits
@@ -787,10 +805,11 @@ func TestAPromptHereComesBeforeAQuestionElsewhere(t *testing.T) {
 		t.Fatalf("with a prompt here out of sight: %d options, want the question in front", n)
 	}
 	h.daemon.onKey("AG02", 1) // the row answers the question in front
+	h.desktop.await(t, "app pick A of 2")
 
 	// The check key answers the prompt here.
 	h.daemon.answer(true)
-	h.desktop.await(t, "approve w101")
+	h.desktop.await(t, "app pick A of 2", "approve w101")
 	if sends := servers.sends(); len(sends) != 0 {
 		t.Fatalf("the check key sent %v elsewhere", sends)
 	}

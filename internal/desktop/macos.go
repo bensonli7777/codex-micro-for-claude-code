@@ -22,6 +22,8 @@ import (
 type MacOS struct {
 	mu   sync.Mutex
 	held uint64 // modifier flags Hold holds down
+
+	app appReader // the Claude app's interface, read for its question dialog
 }
 
 // Detect returns the desktop this session runs on.

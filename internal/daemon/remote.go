@@ -380,6 +380,7 @@ func (d *Daemon) askRemote(ctx context.Context) {
 	r.asked, r.misses = true, 0
 	if r.answering = newRemoteAnswer(ask); r.answering != nil {
 		d.log.Println("remote", id, "question:", len(ask.Questions[0].Options), "options")
+		go d.desktop.AppReady()
 		d.relight()
 	}
 }
@@ -444,6 +445,7 @@ func (d *Daemon) takeRemote(r *remoteSession, option int) {
 			a.ticked[option] = true
 		}
 		d.log.Println("remote", r.id, "question:", verb, letters([]int{option}))
+		d.appPick(option, len(q.Options))
 		d.relight()
 		return
 	case option >= 0:
@@ -466,6 +468,12 @@ func (d *Daemon) takeRemote(r *remoteSession, option int) {
 		a.answers[q.Text] = strings.Join(labels, ", ")
 		a.index++
 		a.ticked = map[int]bool{}
+		// The app's dialog moves on with the row: see follow.
+		if q.Multi {
+			d.appNext(len(q.Options))
+		} else {
+			d.appPick(option, len(q.Options))
+		}
 		d.relight()
 		return
 	}

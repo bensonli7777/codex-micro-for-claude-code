@@ -372,8 +372,72 @@ func (d *Daemon) pick(slot int) bool {
 	if option < s.question.Count {
 		d.log.Println("session", s.pid, "question: option", string(rune('A'+option)))
 		d.tell(s, map[string]any{"type": "action", "action": "pick", "option": option})
+		s.picked, s.checked = &option, false
 	}
 	return true
+}
+
+// The Claude app's question dialog hears nothing of what the row picks
+// until every question has its answer, so on its own it stays on the first
+// question while the row moves on. What the row does short of that is
+// therefore done to the dialog as well: an option is pressed there too,
+// which picks it and moves on, or on a multi-select ticks it, and there the
+// check key turns the dialog to its next question. The answers still go the
+// way they did, all at once after the last question's, which is never
+// pressed: the dialog would send them a second time.
+
+// follow does to the Claude app's dialog what the row last did to a
+// session's question, once its plugin shows what came of it: q, how the
+// question stands now, ticked or the next one. With the dialog answered (a
+// count of 0) that was the last answer, and nothing is pressed. The caller
+// holds d.mu.
+func (d *Daemon) follow(s *Session, q *Question) {
+	picked, checked := s.picked, s.checked
+	s.picked, s.checked = nil, false
+	if q.Count == 0 || !d.appIn(s) {
+		return
+	}
+	if s.question == nil {
+		// A dialog just up: found now, for the first press to be quick.
+		go d.desktop.AppReady()
+		return
+	}
+	switch {
+	case picked != nil:
+		d.appPick(*picked, s.question.Count)
+	case checked:
+		d.appNext(s.question.Count)
+	}
+}
+
+// appPick presses an option of the Claude app's question dialog, of count
+// options. The caller holds d.mu.
+func (d *Daemon) appPick(option, count int) {
+	d.inApp("option "+string(rune('A'+option)), func() bool { return d.desktop.AppPick(option, count) })
+}
+
+// appNext turns the Claude app's question dialog, of count options, to its
+// next question. The caller holds d.mu.
+func (d *Daemon) appNext(count int) {
+	d.inApp("the next question", func() bool { return d.desktop.AppNext(count) })
+}
+
+// inApp does something to the Claude app's question dialog, after what was
+// asked of it before. The caller holds d.mu.
+func (d *Daemon) inApp(what string, do func() bool) {
+	before, done := d.appDone, make(chan struct{})
+	d.appDone = done
+	go func() {
+		defer close(done)
+		if before != nil {
+			<-before
+		}
+		if do() {
+			d.log.Println("claude app: its dialog took", what)
+		} else {
+			d.log.Println("claude app: its dialog did not take", what)
+		}
+	}()
 }
 
 // mostUrgent is the session that has waited longest on you: for a prompt
@@ -525,6 +589,8 @@ func (d *Daemon) answer(approve bool) {
 		d.log.Println("session", s.pid, "prompt:", answer)
 		s.ask <- answer
 		s.ask = nil
+		// The check key answers a multi-select with what is ticked.
+		s.picked, s.checked = nil, approve && s.question != nil && len(s.question.Ticked) > 0
 		d.mu.Unlock()
 		return
 	}

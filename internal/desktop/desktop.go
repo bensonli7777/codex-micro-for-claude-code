@@ -42,6 +42,15 @@ type Desktop interface {
 	// Hold presses or releases a chord for the whole desktop, as a keyboard
 	// would: for dictation apps listening for a held key.
 	Hold(c keys.Chord, down bool) error
+	// AppReady has the Claude app's question dialog at hand for AppPick and
+	// AppNext, which else find it only after a moment.
+	AppReady()
+	// AppPick presses an option of the question dialog the Claude app
+	// shows, the first as 0, as a click on it does: false when the app
+	// shows no dialog with count options.
+	AppPick(option, count int) bool
+	// AppNext turns that dialog, of count options, to its next question.
+	AppNext(count int) bool
 	// Follow calls onFocus with each window that gains focus, until the
 	// context ends. Windows of other apps read as "".
 	Follow(ctx context.Context, onFocus func(window string))
@@ -65,6 +74,9 @@ func (None) Raise(int) bool                       { return false }
 func (None) Show(string) bool                     { return false }
 func (None) Open(string, []string, int) bool      { return false }
 func (None) Hold(keys.Chord, bool) error          { return ErrUnsupported }
+func (None) AppReady()                            {}
+func (None) AppPick(int, int) bool                { return false }
+func (None) AppNext(int) bool                     { return false }
 func (None) Follow(context.Context, func(string)) {}
 
 // output runs a program and returns what it printed, trimmed, or false when

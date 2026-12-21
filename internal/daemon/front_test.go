@@ -290,3 +290,77 @@ func TestAFocusedTerminalReadsTheAnswerBehindBackgroundWork(t *testing.T) {
 		t.Fatalf("its answer read, it shows %v, want idle", l)
 	}
 }
+
+// The Claude app's dialog stays on its first question unless it is told:
+// what the row does short of the last answer is done to it too, once the
+// session's plugin shows what came of it.
+func TestTheAppsDialogFollowsTheRowThroughSeveralQuestions(t *testing.T) {
+	h := newHarness(t, "")
+	a := h.attach(101, nil)
+	h.inApp(map[*client]string{a: "local_a"})
+	h.setState(a, Awaiting)
+	h.daemon.onAppFocus("local_a")
+
+	// A single choice with another after it: it is picked in the dialog
+	// too, which moves on. Not before the next one is up.
+	h.question(a, `{"count":3}`)
+	h.daemon.onKey("AG03", 1)
+	a.next("action")
+	h.desktop.await(t)
+	h.question(a, `{"count":3}`)
+	h.desktop.await(t, "app pick B of 3")
+
+	// That one a multi-select: a tick is pressed, and the check key moves on.
+	h.daemon.onKey("AG02", 1)
+	a.next("action")
+	h.question(a, `{"count":3,"ticked":[0]}`)
+	answer := h.ask(a)
+	h.waitForAsk(a)
+	h.daemon.onKey("ACT07", 1)
+	if got := <-answer; got != "allow" {
+		t.Fatalf("answer = %v, want allow", got)
+	}
+	h.question(a, `{"count":2}`)
+	h.desktop.await(t, "app pick B of 3", "app pick A of 3", "app next of 3")
+
+	// The last answer goes to the session alone: pressed as well, the dialog
+	// would send the answers a second time.
+	h.daemon.onKey("AG02", 1)
+	a.next("action")
+	h.question(a, `{"count":0}`)
+	h.question(a, `{"count":2}`) // a new dialog: nothing left over to press
+	h.desktop.await(t, "app pick B of 3", "app pick A of 3", "app next of 3")
+}
+
+// The check key does nothing to a single choice, or a multi-select with no
+// ticks: neither does the dialog hear of it.
+func TestACheckKeyThatAnswersNothingIsNotPassedOn(t *testing.T) {
+	h := newHarness(t, "")
+	a := h.attach(101, nil)
+	h.inApp(map[*client]string{a: "local_a"})
+	h.setState(a, Awaiting)
+	h.daemon.onAppFocus("local_a")
+	h.question(a, `{"count":3}`)
+	answer := h.ask(a)
+	h.waitForAsk(a)
+	h.daemon.onKey("ACT07", 1)
+	<-answer
+	h.question(a, `{"count":3}`)
+	h.desktop.await(t)
+}
+
+func TestNothingIsPressedForAQuestionOutsideTheApp(t *testing.T) {
+	h := newHarness(t, "")
+	a := h.attach(101, nil) // in a terminal
+	h.setState(a, Awaiting)
+	h.question(a, `{"count":3}`)
+	h.daemon.onKey("AG03", 1)
+	a.next("action")
+	h.question(a, `{"count":3,"ticked":[1]}`)
+	answer := h.ask(a)
+	h.waitForAsk(a)
+	h.daemon.onKey("ACT07", 1)
+	<-answer
+	h.question(a, `{"count":2}`)
+	h.desktop.await(t)
+}
